@@ -1,0 +1,1175 @@
+diff --git a/Telegram/BUILD b/Telegram/BUILD
+index 50927814454f6810abba9560605e1b5c8f37e442..0c23d7b436c69282eb2887d45d924aea710d1c1d 100644
+--- a/Telegram/BUILD
++++ b/Telegram/BUILD
+@@ -2056,7 +2056,10 @@ ios_application(
+     resources = [
+         ":LaunchScreen",
+         #":DefaultAppIcon",
+-    ] + ([":WidgetRuntimeExtension_ExtensionPoint"] if telegram_has_widget_runtime_extension else []),
++    ] + ([":WidgetRuntimeExtension_ExtensionPoint"] if telegram_has_widget_runtime_extension else []) + ([
++        "PreviewAvatars/EvgeniiGorbach.jpg",
++        "PreviewAvatars/NimbleFox.png",
++    ] + glob(["PreviewNews/*.jpg"]) if telegram_bundle_id == "org.telegaconcept.Preview" else []),
+     frameworks = [
+         ":MtProtoKitFramework",
+         ":SwiftSignalKitFramework",
+diff --git a/build-system/Make/Make.py b/build-system/Make/Make.py
+index 2c266a1a7155e5fcf78ddf7680135f6d337bfa18..2fb725bc58d4c69e3230bc6dae4a100227bf8edc 100644
+--- a/build-system/Make/Make.py
++++ b/build-system/Make/Make.py
+@@ -673,6 +673,15 @@ def build(bazel, arguments):
+ 
+     bazel_command_line.set_split_swiftmodules(arguments.enableParallelSwiftmoduleGeneration)
+ 
++    if arguments.simulatorPreview:
++        if arguments.configuration != 'debug_sim_arm64' or not arguments.xcodeManagedCodesigning:
++            raise ValueError('Simulator preview requires debug_sim_arm64 and --xcodeManagedCodesigning')
++        bazel_command_line.set_disable_provisioning_profiles()
++        bazel_command_line.common_build_args.append('--//Telegram:disableExtensions')
++        dist = os.path.abspath('build-input/dist')
++        if os.path.isdir(dist):
++            bazel_command_line.common_build_args.append('--distdir=' + dist)
++
+     bazel_command_line.invoke_build()
+ 
+     # App Store review rejects a non-public libicucore function, and nothing before it does (ICUImportCheck.py).
+@@ -1094,6 +1103,8 @@ if __name__ == '__main__':
+         metavar='number'
+     )
+     add_project_and_build_common_arguments(buildParser)
++    buildParser.add_argument('--simulatorPreview', action='store_true',
++                             help='Build the simulator preview without signing profiles or extensions.')
+     buildParser.add_argument(
+         '--configuration',
+         choices=[
+diff --git a/submodules/AccountContext/Sources/AccountContext.swift b/submodules/AccountContext/Sources/AccountContext.swift
+index 79198e7ef45f21c009f99904d0e152c72cecec28..54fb0430ee397f294b317e37d3b183cc7e30680c 100644
+--- a/submodules/AccountContext/Sources/AccountContext.swift
++++ b/submodules/AccountContext/Sources/AccountContext.swift
+@@ -1907,6 +1907,8 @@ public protocol SharedAccountContext: AnyObject {
+     var hasGroupCallOnScreen: Signal<Bool, NoError> { get }
+     var currentGroupCallController: ViewController? { get }
+         
++    /// Switch directly to the other account's chats with the tab's transition.
++    func switchToAccountFromTab(id: AccountRecordId, peer: EnginePeer)
+     func switchToAccount(id: AccountRecordId, fromSettingsController settingsController: ViewController?, withChatListController chatListController: ViewController?)
+     func beginNewAuth(testingEnvironment: Bool)
+ }
+diff --git a/submodules/AvatarNode/Sources/PeerAvatar.swift b/submodules/AvatarNode/Sources/PeerAvatar.swift
+index caf06427e9d569ff95b7c27847d07b334aedb644..7a230f2a5326d87f496a1624591221427ce36dfc 100644
+--- a/submodules/AvatarNode/Sources/PeerAvatar.swift
++++ b/submodules/AvatarNode/Sources/PeerAvatar.swift
+@@ -27,6 +27,21 @@ public enum PeerAvatarImageType {
+     case complete
+ }
+ 
++// Fill the inset bounds uniformly. Insetting an already scaled portrait changes its aspect ratio.
++private func drawAvatarImage(_ image: CGImage, in context: CGContext, bounds: CGRect) {
++    if image.width == image.height && bounds.width == bounds.height {
++        context.draw(image, in: bounds)
++        return
++    }
++    let scale = max(bounds.width / CGFloat(image.width), bounds.height / CGFloat(image.height))
++    let width = CGFloat(image.width) * scale
++    let height = CGFloat(image.height) * scale
++    context.saveGState()
++    context.clip(to: bounds)
++    context.draw(image, in: CGRect(x: bounds.midX - width * 0.5, y: bounds.midY - height * 0.5, width: width, height: height))
++    context.restoreGState()
++}
++
+ public func peerAvatarImageData(postbox: Postbox, peerReference: PeerReference?, authorOfMessage: MessageReference?, representation: TelegramMediaImageRepresentation?, synchronousLoad: Bool) -> Signal<(Data, PeerAvatarImageType)?, NoError>? {
+     if let smallProfileImage = representation {
+         let resourceData = postbox.mediaBox.resourceData(smallProfileImage.resource, attemptSynchronously: synchronousLoad)
+@@ -230,7 +245,7 @@ public func peerAvatarImage(postbox: Postbox, peerReference: PeerReference?, aut
+                                 let imageContextSize = size.width > 200.0 ? CGSize(width: 192.0, height: 192.0) : CGSize(width: 64.0, height: 64.0)
+                                 if let imageContext = DrawingContext(size: imageContextSize, scale: 1.0, clear: true) {
+                                     imageContext.withFlippedContext { c in
+-                                        c.draw(dataImage, in: CGRect(origin: CGPoint(), size: imageContextSize))
++                                        drawAvatarImage(dataImage, in: c, bounds: CGRect(origin: .zero, size: imageContextSize))
+                                         
+                                         context.setBlendMode(.saturation)
+                                         context.setFillColor(UIColor(rgb: 0xffffff, alpha: 1.0).cgColor)
+@@ -250,9 +265,7 @@ public func peerAvatarImage(postbox: Postbox, peerReference: PeerReference?, aut
+                                 }
+                             }
+                             
+-                            let filledSize = CGSize(width: dataImage.width, height: dataImage.height).aspectFilled(displayDimensions)
+-                            
+-                            context.draw(dataImage, in: CGRect(origin: CGPoint(x: floor((displayDimensions.width - filledSize.width) / 2.0), y: floor((displayDimensions.height - filledSize.height) / 2.0)), size: filledSize).insetBy(dx: inset, dy: inset))
++                            drawAvatarImage(dataImage, in: context, bounds: CGRect(origin: .zero, size: displayDimensions).insetBy(dx: inset, dy: inset))
+                             if blurred {
+                                 context.setBlendMode(.normal)
+                                 context.setFillColor(UIColor(rgb: 0x000000, alpha: 0.45).cgColor)
+@@ -339,7 +352,7 @@ public func peerAvatarImage(postbox: Postbox, peerReference: PeerReference?, aut
+                                 context.clear(CGRect(origin: CGPoint(), size: displayDimensions))
+                                 context.setBlendMode(.copy)
+                                 
+-                                context.draw(dataImage, in: CGRect(origin: CGPoint(), size: displayDimensions).insetBy(dx: inset, dy: inset))
++                                drawAvatarImage(dataImage, in: context, bounds: CGRect(origin: .zero, size: displayDimensions).insetBy(dx: inset, dy: inset))
+                             } else {
+                                 if let emptyColor = emptyColor {
+                                     context.clear(CGRect(origin: CGPoint(), size: displayDimensions))
+diff --git a/submodules/TabBarUI/Sources/TabBarController.swift b/submodules/TabBarUI/Sources/TabBarController.swift
+index ff6ddbf6b84ff13c08e932d28bf87f54108df552..c9418c8f4ce02d2362f36cd71ba13d50a4850ea7 100644
+--- a/submodules/TabBarUI/Sources/TabBarController.swift
++++ b/submodules/TabBarUI/Sources/TabBarController.swift
+@@ -175,6 +175,23 @@ open class TabBarControllerImpl: ViewController, TabBarController {
+     }
+     
+     public var currentController: ViewController?
++
++    private weak var lastTapSource: ViewController?
++    /// The tab visible before the first tap, available only while handling the double tap.
++    public private(set) weak var doubleTapSource: ViewController?
++
++    /// Return the highlight without replacing the departing page. Call the result if the switch is cancelled.
++    public func highlightDoubleTapSource() -> (() -> Void)? {
++        guard let source = self.doubleTapSource, source !== self.currentController,
++              let index = self.controllers.firstIndex(where: { $0 === source }) else {
++            return nil
++        }
++        self.tabBarControllerNode.updateSelectedIndex(index: index)
++        return { [weak self] in
++            guard let self else { return }
++            self.tabBarControllerNode.updateSelectedIndex(index: self.selectedIndex)
++        }
++    }
+     
+     override public var transitionNavigationBar: NavigationBar? {
+         return self.currentController?.navigationBar
+@@ -281,6 +298,7 @@ open class TabBarControllerImpl: ViewController, TabBarController {
+                     return
+                 }
+ 
++                strongSelf.lastTapSource = strongSelf.currentController
+                 let timestamp = CACurrentMediaTime()
+                 if strongSelf.debugTapCounter.0 < timestamp - 0.4 {
+                     strongSelf.debugTapCounter.0 = timestamp
+@@ -354,6 +372,9 @@ open class TabBarControllerImpl: ViewController, TabBarController {
+                 return
+             }
+             if index >= 0 && index < self.tabBarControllerNode.tabBarItems.count {
++                self.pendingControllerDisposable.set(nil)
++                self.doubleTapSource = self.lastTapSource
++                defer { self.doubleTapSource = nil }
+                 self.controllers[index].tabBarItemPerformDoubleTapAction()
+             }
+         }, contextAction: { [weak self] index, view, gesture in
+diff --git a/submodules/TelegramCore/Sources/Account/Account.swift b/submodules/TelegramCore/Sources/Account/Account.swift
+index c3f81b5f19b20ffe6708967d57b2a287e2c988da..523fc8df7392850729a3e4943c8f59f0dc23dba6 100644
+--- a/submodules/TelegramCore/Sources/Account/Account.swift
++++ b/submodules/TelegramCore/Sources/Account/Account.swift
+@@ -345,6 +345,11 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
+                 |> mapToSignal { localizationSettings, proxySettings, networkEngine, leanSyncCoreInputs -> Signal<AccountResult, NoError> in
+                     return postbox.transaction { transaction -> (PostboxCoding?, LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration, Bool) in
+                         var state = transaction.getState()
++                        #if targetEnvironment(simulator)
++                        if OfflinePreview.isEnabled {
++                            state = OfflinePreview.prepareContent(id: id, state: state, transaction: transaction, appVersion: networkArguments.appVersion)
++                        }
++                        #endif
+                         if state == nil, let backupData = backupData {
+                             let backupState = AuthorizedAccountState(isTestingEnvironment: beginWithTestingEnvironment, masterDatacenterId: backupData.masterDatacenterId, peerId: PeerId(backupData.peerId), state: nil, invalidatedChannels: [])
+                             state = backupState
+@@ -1482,7 +1487,7 @@ public class Account {
+             }
+         }
+         let launchTimeline = network.launchTimeline
+-        self.networkStateValue.set(networkStateSignal
++        self.networkStateValue.set((OfflinePreview.isEnabled ? .single(.online(proxy: nil)) : networkStateSignal)
+         |> distinctUntilChanged
+         |> beforeNext { state -> Void in
+             // The chat list's title as it shows: every change, the first `online` clearing the launch's title.
+@@ -1528,7 +1533,7 @@ public class Account {
+             if shouldBeMaster == .always && !isMaster {
+                 self?.postbox.becomeMasterClient()
+             }
+-            return (shouldBeMaster == .now || shouldBeMaster == .always) && isMaster
++            return !OfflinePreview.isEnabled && (shouldBeMaster == .now || shouldBeMaster == .always) && isMaster
+         }
+         |> distinctUntilChanged
+         
+diff --git a/submodules/TelegramCore/Sources/Account/AccountManager.swift b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+index 6e92795fe54fb12506144f2ecc236d6c32c55c24..f93ed2249b7888a11bb3f0ad919b98cf2ffed995 100644
+--- a/submodules/TelegramCore/Sources/Account/AccountManager.swift
++++ b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+@@ -368,6 +368,7 @@ public func currentAccount(allocateIfNotExists: Bool, networkArguments: NetworkI
+ }
+ 
+ public func logoutFromAccount(id: AccountRecordId, accountManager: AccountManager<TelegramAccountManagerTypes>, alreadyLoggedOutRemotely: Bool) -> Signal<Void, NoError> {
++    if OfflinePreview.isEnabled { return .single(()) }
+     Logger.shared.log("AccountManager", "logoutFromAccount \(id)")
+     return accountManager.transaction { transaction -> Void in
+         transaction.updateRecord(id, { current in
+diff --git a/submodules/TelegramCore/Sources/Network/Network.swift b/submodules/TelegramCore/Sources/Network/Network.swift
+index 1072269cd0ee38882a622b242619b814e9f570ed..1443db567b01e8fa8955fa75dc3faf8212221c0d 100644
+--- a/submodules/TelegramCore/Sources/Network/Network.swift
++++ b/submodules/TelegramCore/Sources/Network/Network.swift
+@@ -565,6 +565,14 @@ func initializedNetwork(accountId: AccountRecordId, arguments: NetworkInitializa
+     // TelegramApi's field accessors are inlined into this module; trap if it was built against a
+     // different TelegramApi layout (stale objects from an incremental non-Bazel build).
+     tlVerifyClientLayout()
++    #if targetEnvironment(simulator)
++    if OfflinePreview.isEnabled {
++        // Use the isolated network constructor before any DC discovery, keychain, proxy or live engine setup.
++        let network = Network.makeForTesting(engine: PreviewNetworkEngine(datacenterId: datacenterId), basePath: basePath, encryptionProvider: arguments.encryptionProvider, datacenterId: datacenterId)
++        network.requestGate.close()
++        return .single(network)
++    }
++    #endif
+     return Signal { subscriber in
+         let queue = Queue()
+         queue.async {
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Feed/AddedFeedContext.swift b/submodules/TelegramCore/Sources/TelegramEngine/Feed/AddedFeedContext.swift
+index 9e7c9c4e12bb58eaaca9de648a21a8dec7831f59..5434afeb77b5a3dd901cc25c68d49e75fa448675 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Feed/AddedFeedContext.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Feed/AddedFeedContext.swift
+@@ -40,6 +40,14 @@ struct AddedFeedServices {
+ /// One `feed.getFeed` page, stored and grouped (newest first). nil on a network error.
+ private func fetchAddedFeedPage(services: AddedFeedServices, filterId: Int32, offsetToMaxRead: Bool, offsetPosition: EngineFeedPosition?, addOffset: Int32, limit: Int32) -> Signal<AddedFeedPage?, NoError> {
+ #if TELEGRAM_NEWS_FEED_API
++#if targetEnvironment(simulator)
++    if OfflinePreview.isEnabled {
++        return services.postbox.transaction { transaction -> AddedFeedPage? in
++            let entries = OfflinePreview.newsEntries(transaction: transaction, limit: limit)
++            return AddedFeedPage(entries: entries, readMaxPosition: nil)
++        }
++    }
++#endif
+     var flags: Int32 = 0
+     if offsetPosition != nil {
+         flags |= 1 << 0
+@@ -112,6 +120,13 @@ final class AddedFeedContextImpl {
+ 
+         let cacheEntryId = addedFeedCacheEntryId(filterId: filterId)
+         self.cacheDisposable.set((services.postbox.transaction { transaction -> CachedAddedFeed? in
++            #if targetEnvironment(simulator)
++            // The preview already has every post. Resolve them before the first frame.
++            if OfflinePreview.isEnabled {
++                let entries = OfflinePreview.newsEntries(transaction: transaction, limit: addedFeedInitialPageLimit)
++                return CachedAddedFeed(entries: entries, readMaxPosition: nil)
++            }
++            #endif
+             return transaction.retrieveItemCacheEntry(id: cacheEntryId)?.get(CachedAddedFeed.self)
+         }
+         |> deliverOn(queue)).start(next: { [weak self] cached in
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Feed/ForYouFeedContext.swift b/submodules/TelegramCore/Sources/TelegramEngine/Feed/ForYouFeedContext.swift
+index 5d021fde472c1cfbdd346dca63dab89d72d80abb..b74a83f522951d3f7d50efa2cb098f658aa51912 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Feed/ForYouFeedContext.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Feed/ForYouFeedContext.swift
+@@ -54,6 +54,13 @@ func requestForYouBatch(
+ /// `refresh()`'s batch only.
+ private func fetchForYouBatch(account: Account, query: String?, limit: Int32, refresh: Bool) -> Signal<[EngineForYouItem]?, NoError> {
+ #if TELEGRAM_NEWS_FEED_API
++#if targetEnvironment(simulator)
++    if OfflinePreview.isEnabled {
++        return account.postbox.transaction { transaction -> [EngineForYouItem]? in
++            return OfflinePreview.newsEntries(transaction: transaction, query: query, limit: limit).map(EngineForYouItem.post)
++        }
++    }
++#endif
+     let requestDescription = "getForYou(\(query == nil ? "" : "query, ")\(refresh ? "refresh, " : "")limit: \(limit))"
+     return requestForYouBatch(query: query, limit: limit, refresh: refresh, request: { request in
+         account.network.request(request)
+@@ -121,6 +128,13 @@ private final class ForYouFeedContextImpl {
+ 
+         let entryId = forYouFeedCacheEntryId()
+         self.cacheDisposable.set((account.postbox.transaction { transaction -> CachedForYouFeed? in
++            #if targetEnvironment(simulator)
++            // The preview already has every post. Resolve them before the first frame.
++            if OfflinePreview.isEnabled {
++                let entries = OfflinePreview.newsEntries(transaction: transaction, limit: forYouBatchLimit(for: []))
++                return CachedForYouFeed(items: entries.map(EngineForYouItem.post))
++            }
++            #endif
+             return transaction.retrieveItemCacheEntry(id: entryId)?.get(CachedForYouFeed.self)
+         }
+         |> deliverOn(queue)).start(next: { [weak self] cached in
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
+index 939eafa529e60afed9fabb4c4fde72e249d8fb0b..b9bb7de283f3c9e2cc5c8a61198f05c969918234 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
+@@ -676,7 +676,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+                 self?.openPaymentMethod()
+             },
+             switchToAccount: { [weak self] accountId in
+-                self?.switchToAccount(id: accountId)
++                self?.controller?.switchToAccountFromProfile(id: accountId)
+             },
+             logoutAccount: { [weak self] accountId in
+                 self?.logoutAccount(id: accountId)
+@@ -6989,7 +6989,7 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
+                 if accountTabBarAvatarBadge > 0 {
+                     otherAccountsBadge = compactNumericCountString(Int(accountTabBarAvatarBadge), decimalSeparator: presentationData.dateTimeFormat.decimalSeparator)
+                 }
+-                let hasWarning = notificationsWarning || phoneNumberWarning || passwordWarning
++                let hasWarning = !OfflinePreview.isEnabled && (notificationsWarning || phoneNumberWarning || passwordWarning)
+                 // The numeric badge of the other accounts is read as it shows; the warning mark is not.
+                 return (presentationData.strings.Settings_Title, accountTabBarAvatar?.0 ?? icon, accountTabBarAvatar?.1 ?? icon, hasWarning ? "!" : otherAccountsBadge, hasWarning ? presentationData.strings.VoiceOver_TabBar_AttentionRequired : nil, accountTabBarAvatar != nil, presentationData.reduceMotion)
+             }
+@@ -7368,17 +7368,23 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
+     }
+     
+     override public func tabBarItemHasDoubleTapAction() -> Bool {
+-        return false
++        return self.accountsAndPeersValue?.1.isEmpty == false
+     }
+-    
++
+     override public func tabBarItemPerformDoubleTapAction() {
+-        guard let (maybePrimary, other) = self.accountsAndPeersValue, let _ = maybePrimary else {
++        guard let next = self.accountsAndPeersValue?.1.first else { return }
++        self.switchToAccountFromProfile(id: next.0.account.id)
++    }
++
++    fileprivate func switchToAccountFromProfile(id: AccountRecordId) {
++        guard let (primary, other) = self.accountsAndPeersValue, primary != nil,
++              let next = other.first(where: { $0.0.account.id == id }) else {
+             return
+         }
+-        for account in other {
+-            self.controllerNode.switchToAccount(id: account.0.account.id)
+-            break
+-        }
++        // The departing card is live. Keep its avatar and other-account rows
++        // on this profile while the incoming Settings screen subscribes.
++        self.accountsAndPeers.set(.never())
++        self.context.sharedContext.switchToAccountFromTab(id: next.0.account.id, peer: next.1)
+     }
+     
+     override public func tabBarItemContextAction(sourceView: ContextExtractedContentContainingView, gesture: ContextGesture) {
+@@ -7400,16 +7406,10 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
+         })))
+         
+         
+-        //let avatarSize = CGSize(width: 28.0, height: 28.0)
+-        
+         items.append(.custom(AccountPeerContextItem(context: self.context, account: self.context.account, peer: primary.1, action: { _, f in
+             f(.default)
+         }), true))
+         
+-        /*items.append(.action(ContextMenuActionItem(text: primary.1.displayTitle(strings: strings, displayOrder: presentationData.nameDisplayOrder), icon: { _ in nil }, iconSource: ContextMenuActionItemIconSource(size: avatarSize, signal: peerAvatarCompleteImage(account: primary.0.account, peer: primary.1, size: avatarSize)), action: { _, f in
+-            f(.default)
+-        })))*/
+-        
+         if !other.isEmpty {
+             items.append(.separator)
+         }
+@@ -7417,19 +7417,9 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
+         for account in other {
+             let id = account.0.account.id
+             items.append(.custom(AccountPeerContextItem(context: self.context, account: account.0.account, peer: account.1, action: { [weak self] _, f in
+-                guard let strongSelf = self else {
+-                    return
+-                }
+-                strongSelf.controllerNode.switchToAccount(id: id)
+                 f(.dismissWithoutContent)
++                self?.switchToAccountFromProfile(id: id)
+             }), true))
+-            /*items.append(.action(ContextMenuActionItem(text: account.1.displayTitle(strings: strings, displayOrder: presentationData.nameDisplayOrder), badge: account.2 != 0 ? ContextMenuActionBadge(value: "\(account.2)", color: .accent) : nil, icon: { _ in nil }, iconSource: ContextMenuActionItemIconSource(size: avatarSize, signal: peerAvatarCompleteImage(account: account.0.account, peer: account.1, size: avatarSize)), action: { [weak self] _, f in
+-                guard let strongSelf = self else {
+-                    return
+-                }
+-                strongSelf.controllerNode.switchToAccount(id: id)
+-                f(.dismissWithoutContent)
+-            })))*/
+         }
+         
+         let controller = makeContextController(presentationData: self.presentationData, source: .reference(SettingsTabBarContextReferenceContentSource(controller: self, sourceView: sourceView)), items: .single(ContextController.Items(content: .list(items))), recognizer: nil, gesture: gesture)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsTabActions.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsTabActions.swift
+index 28adc6bc2229f9256ee7e705b457383e76f9b4ea..283ea50f75eb219e373b62343e170ae00fb46399 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsTabActions.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsTabActions.swift
+@@ -64,11 +64,6 @@ extension PeerInfoScreenNode {
+         }
+     }
+ 
+-    func switchToAccount(id: AccountRecordId) {
+-        self.accountsAndPeers.set(.never())
+-        self.context.sharedContext.switchToAccount(id: id, fromSettingsController: nil, withChatListController: nil)
+-    }
+-    
+     func logoutAccount(id: AccountRecordId) {
+         let presentationData = self.presentationData
+         self.logoutConfirmationDisposable.set(nil)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowActions.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowActions.swift
+index 83cf8fda967fea2e64dee609393222f0de26c953..3e059d3bec96b6dcb26b1a88a310a5e4e92c7358 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowActions.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowActions.swift
+@@ -26,7 +26,7 @@ extension SettingsScreen {
+                 return
+             }
+             #endif
+-            self.switchToAccount(id: id)
++            self.switchToAccountFromProfile(id: id)
+         case let .dismissSuggestion(suggestion):
+             #if DEBUG
+             if settingsV2DebugFakeRows {
+@@ -40,12 +40,6 @@ extension SettingsScreen {
+         }
+     }
+ 
+-    /// Today's: stops the accounts' updates (the tab is about to be rebuilt for the other account) and switches.
+-    func switchToAccount(id: AccountRecordId) {
+-        self.accountsAndPeers.set(.never())
+-        self.context.sharedContext.switchToAccount(id: id, fromSettingsController: nil, withChatListController: nil)
+-    }
+-
+     /// Today's account menu: that account's chat list as the preview; Mark All As Read while it has unread chats, Log Out.
+     func openAccountMenu(id: AccountRecordId, sourceView: UIView, gesture: ContextGesture?) {
+         var selectedAccount: Account?
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
+index e7cec918b759ea3ea2b456e97a93cfd885c64b74..413595e4ad73d927011abfe9aa53cb8a7c64e6ec 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
+@@ -371,14 +371,23 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
+     // MARK: - The tab (today's)
+ 
+     override public func tabBarItemHasDoubleTapAction() -> Bool {
+-        return false
++        return self.accountsAndPeersValue?.1.isEmpty == false
+     }
+ 
+     override public func tabBarItemPerformDoubleTapAction() {
+-        guard let (maybePrimary, other) = self.accountsAndPeersValue, maybePrimary != nil, let account = other.first else {
++        guard let next = self.accountsAndPeersValue?.1.first else { return }
++        self.switchToAccountFromProfile(id: next.0.account.id)
++    }
++
++    func switchToAccountFromProfile(id: AccountRecordId) {
++        guard let (primary, other) = self.accountsAndPeersValue, primary != nil,
++              let next = other.first(where: { $0.0.account.id == id }) else {
+             return
+         }
+-        self.switchToAccount(id: account.0.account.id)
++        // The departing card is live. Keep its avatar and other-account rows
++        // on this profile while the incoming Settings screen subscribes.
++        self.accountsAndPeers.set(.never())
++        self.context.sharedContext.switchToAccountFromTab(id: next.0.account.id, peer: next.1)
+     }
+ 
+     /// Today's account switcher: Add Account, this account, then the others (a tap switches).
+@@ -405,8 +414,8 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
+         for account in other {
+             let id = account.0.account.id
+             items.append(.custom(AccountPeerContextItem(context: self.context, account: account.0.account, peer: account.1, action: { [weak self] _, f in
+-                self?.switchToAccount(id: id)
+                 f(.dismissWithoutContent)
++                self?.switchToAccountFromProfile(id: id)
+             }), true))
+         }
+         let controller = makeContextController(presentationData: presentationData, source: .reference(SettingsTabContextReferenceContentSource(sourceView: sourceView)), items: .single(ContextController.Items(content: .list(items))), recognizer: nil, gesture: gesture)
+diff --git a/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarComponent.swift b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarComponent.swift
+index 82ac96d6ab884aba8750278557219f0ec101d3d6..2d0aac15370a9e6865841f6f4676a9b9018551fc 100644
+--- a/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarComponent.swift
++++ b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarComponent.swift
+@@ -593,10 +593,15 @@ public final class TabBarComponent: Component {
+         private var component: TabBarComponent?
+         private weak var state: EmptyComponentState?
+ 
+-        /// Along the bar's axis: where the drag started, where the lens is now, and the item's length.
+-        private var selectionGestureState: (start: CGFloat, current: CGFloat, itemLength: CGFloat, itemId: AnyHashable)?
++        private enum SelectionMode {
++            case direct
++            case firstTap
++            case secondTap
++        }
++
++        private var selectionGestureState: (start: CGFloat, current: CGFloat, itemLength: CGFloat, itemId: AnyHashable, mode: SelectionMode)?
+         private var overrideSelectedItemId: AnyHashable?
+-        private var pendingDoubleTapItem: (id: AnyHashable, previouslySelectedId: AnyHashable?, timer: Foundation.Timer)?
++        private var lastTap: (id: AnyHashable, timestamp: TimeInterval)?
+ 
+         public var currentSearchNode: ASDisplayNode? {
+             return self.searchView?.searchBarNode
+@@ -693,10 +698,6 @@ public final class TabBarComponent: Component {
+             fatalError("init(coder:) has not been implemented")
+         }
+         
+-        deinit {
+-            self.pendingDoubleTapItem?.timer.invalidate()
+-        }
+-        
+         public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+             return true
+         }
+@@ -709,11 +710,19 @@ public final class TabBarComponent: Component {
+             case .began:
+                 if let search = component.search, search.isActive {
+                 } else if let location = recognizer.trackedLocation(in: self), let itemId = self.item(at: location), let itemView = self.itemViews[itemId]?.view {
+-                    if let pendingDoubleTapItemValue = self.pendingDoubleTapItem, pendingDoubleTapItemValue.id != itemId {
+-                        self.pendingDoubleTapItem = nil
+-                        pendingDoubleTapItemValue.timer.invalidate()
++                    let lastTap = self.lastTap
++                    self.lastTap = nil
++                    let mode: SelectionMode
++                    if component.items.first(where: { $0.id == itemId })?.doubleTapAction != nil {
++                        if let lastTap, lastTap.id == itemId, recognizer.touchTimestamp - lastTap.timestamp <= 0.25 {
++                            mode = .secondTap
++                        } else {
++                            mode = .firstTap
++                        }
++                    } else {
++                        mode = .direct
+                     }
+-                    
++
+                     let start: CGFloat
+                     let itemLength: CGFloat
+                     switch component.axis {
+@@ -724,14 +733,19 @@ public final class TabBarComponent: Component {
+                         start = itemView.frame.minY - 4.0
+                         itemLength = itemView.bounds.height
+                     }
+-                    self.selectionGestureState = (start, start, itemLength, itemId)
++                    self.selectionGestureState = (start, start, itemLength, itemId, mode)
+                     self.state?.updated(transition: .spring(duration: 0.4), isLocal: true)
+                 }
+             case .changed:
+                 if let search = component.search, search.isActive {
+                 } else if var selectionGestureState = self.selectionGestureState {
+                     let translation = recognizer.translation(in: self)
+-                    selectionGestureState.current = selectionGestureState.start + (component.axis == .horizontal ? translation.x : translation.y)
++                    let displacement = component.axis == .horizontal ? translation.x : translation.y
++                    if selectionGestureState.mode != .direct {
++                        guard abs(displacement) >= 10.0 else { return }
++                        selectionGestureState.mode = .direct
++                    }
++                    selectionGestureState.current = selectionGestureState.start + displacement
+                     if let location = recognizer.trackedLocation(in: self), let itemId = self.item(at: location) {
+                         selectionGestureState.itemId = itemId
+                     }
+@@ -748,42 +762,19 @@ public final class TabBarComponent: Component {
+                             return
+                         }
+                         
+-                        var handledDoubleTap = false
+-                        if let pendingDoubleTapItemValue = self.pendingDoubleTapItem {
+-                            self.pendingDoubleTapItem = nil
+-                            pendingDoubleTapItemValue.timer.invalidate()
+-                            
+-                            if pendingDoubleTapItemValue.id == selectionGestureState.itemId {
+-                                handledDoubleTap = true
+-                                item.doubleTapAction?()
+-                            }
++                        if selectionGestureState.mode == .secondTap, let doubleTap = item.doubleTapAction {
++                            self.itemWithActiveContextGesture = nil
++                            self.contextGestureContainerView.contextGesture?.cancel()
++                            self.state?.updated(transition: .spring(duration: 0.4), isLocal: true)
++                            doubleTap()
++                            return
+                         }
+-                        
+-                        if !handledDoubleTap {
+-                            if item.doubleTapAction != nil {
+-                                let timer = Foundation.Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false, block: { [weak self] timer in
+-                                    guard let self else {
+-                                        return
+-                                    }
+-                                    if let pendingDoubleTapItemValue = self.pendingDoubleTapItem, pendingDoubleTapItemValue.timer === timer {
+-                                        self.pendingDoubleTapItem = nil
+-                                        
+-                                        self.overrideSelectedItemId = pendingDoubleTapItemValue.id
+-                                        if let item = component.items.first(where: { $0.id == pendingDoubleTapItemValue.id }) {
+-                                            item.action(false)
+-                                        }
+-                                        
+-                                        self.state?.updated(transition: .spring(duration: 0.4), isLocal: true)
+-                                    }
+-                                })
+-                                self.overrideSelectedItemId = selectionGestureState.itemId
+-                                item.action(false)
+-                                self.pendingDoubleTapItem = (selectionGestureState.itemId, self.overrideSelectedItemId, timer)
+-                            } else {
+-                                self.overrideSelectedItemId = selectionGestureState.itemId
+-                                item.action(false)
+-                            }
++                        // The first tap selects immediately. Only a later touch reads its timestamp.
++                        if selectionGestureState.mode == .firstTap {
++                            self.lastTap = (item.id, recognizer.touchTimestamp)
+                         }
++                        self.select(item: item)
++                        return
+                     }
+                     self.state?.updated(transition: .spring(duration: 0.4), isLocal: true)
+                 }
+@@ -796,7 +787,7 @@ public final class TabBarComponent: Component {
+             return super.hitTest(point, with: event)
+         }
+         
+-        /// The tap without the gesture: what activating an item from VoiceOver does.
++        /// Commit a single activation from a tap or VoiceOver.
+         private func select(item: Item) {
+             self.overrideSelectedItemId = item.id
+             item.action(false)
+@@ -958,6 +949,7 @@ public final class TabBarComponent: Component {
+             }
+             let tabsSize = itemsLayout.size
+ 
++            let isTracking = self.selectionGestureState != nil
+             var selectedItemFrame: CGRect?
+             for index in 0 ..< component.items.count {
+                 let item = component.items[index]
+@@ -1060,7 +1052,7 @@ public final class TabBarComponent: Component {
+                     itemTransition.setFrame(view: itemComponentView, frame: itemFrame)
+                     itemTransition.setPosition(view: selectedItemComponentView, position: itemFrame.center)
+                     itemTransition.setBounds(view: selectedItemComponentView, bounds: CGRect(origin: CGPoint(), size: itemFrame.size))
+-                    itemTransition.setScale(view: selectedItemComponentView, scale: (self.selectionGestureState != nil && component.isLiftedStateEnabled) ? 1.15 : 1.0)
++                    itemTransition.setScale(view: selectedItemComponentView, scale: (isTracking && component.isLiftedStateEnabled) ? 1.15 : 1.0)
+                     
+                     if let previousComponent, previousComponent.selectedId != item.id, isItemSelected {
+                         itemComponentView.playSelectionAnimation()
+@@ -1107,7 +1099,7 @@ public final class TabBarComponent: Component {
+                 lensSelectionFrame = CGRect(x: 0.0, y: 0.0, width: 48.0, height: 48.0)
+             }
+             
+-            self.liquidLensView.update(size: lensSize, cornerRadius: component.axis == .vertical ? lensSize.width * 0.5 : nil, selectionOrigin: lensSelectionFrame.origin, selectionSize: lensSelectionFrame.size, inset: 4.0, isDark: component.theme.overallDarkAppearance, isLifted: self.selectionGestureState != nil && component.isLiftedStateEnabled, isCollapsed: isLensCollapsed, transition: transition)
++            self.liquidLensView.update(size: lensSize, cornerRadius: component.axis == .vertical ? lensSize.width * 0.5 : nil, selectionOrigin: lensSelectionFrame.origin, selectionSize: lensSelectionFrame.size, inset: 4.0, isDark: component.theme.overallDarkAppearance, isLifted: isTracking && component.isLiftedStateEnabled, isCollapsed: isLensCollapsed, transition: transition)
+ 
+             var size = tabsSize
+ 
+diff --git a/submodules/TelegramUI/Components/TabSelectionRecognizer/Sources/TabSelectionRecognizer.swift b/submodules/TelegramUI/Components/TabSelectionRecognizer/Sources/TabSelectionRecognizer.swift
+index b2bfc0abb6bdb05124c9766ac9321f8693ec53d6..ee92a4452160a32698efd3e80015a93fd7294a85 100644
+--- a/submodules/TelegramUI/Components/TabSelectionRecognizer/Sources/TabSelectionRecognizer.swift
++++ b/submodules/TelegramUI/Components/TabSelectionRecognizer/Sources/TabSelectionRecognizer.swift
+@@ -2,6 +2,9 @@ import Foundation
+ import UIKit
+ 
+ public final class TabSelectionRecognizer: UIGestureRecognizer {
++    /// Event time is independent of main-thread work performed when selecting a tab.
++    public private(set) var touchTimestamp: TimeInterval = 0.0
++
+     private var initialLocation: CGPoint?
+     private var currentLocation: CGPoint?
+     
+@@ -27,12 +30,14 @@ public final class TabSelectionRecognizer: UIGestureRecognizer {
+         }
+         self.currentLocation = self.initialLocation
+         
++        self.touchTimestamp = event.timestamp
+         self.state = .began
+     }
+     
+     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+         super.touchesEnded(touches, with: event)
+         
++        self.touchTimestamp = event.timestamp
+         self.state = .ended
+     }
+     
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index 6444271d57e366de89bc3974befc5873eccec2cc..f280310b5fac85fddad91ccd9a7adb425242d22f 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -18,6 +18,8 @@ import AccountContext
+ import ChatInputDictation
+ import OverlayStatusController
+ import UndoUI
++import Markdown
++import TabBarLayout
+ import LegacyUI
+ import PassportUI
+ import SettingsUI
+@@ -252,6 +254,39 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+     private var accountManager: AccountManager<TelegramAccountManagerTypes>?
+     private var accountManagerState: AccountManagerState?
+     
++    private var pendingAccountTransition: (id: AccountRecordId, peer: EnginePeer)?
++    private weak var accountTransition: AccountSwitchTransition?
++    private weak var accountSwitchNotice: UndoOverlayController?
++
++    func beginAccountTransition(id: AccountRecordId, peer: EnginePeer) {
++        self.accountSwitchNotice?.dismiss()
++        self.accountTransition?.cancelTransition()
++        self.pendingAccountTransition = (id, peer)
++        if let previous = self.mainWindow.viewController, let transition = AccountSwitchTransition(from: previous) {
++            self.accountTransition = transition
++        }
++    }
++
++    private func showAccountSwitchNotice(context: AuthorizedApplicationContext, peer: EnginePeer) {
++        guard self.contextValue === context, self.pendingAccountTransition == nil,
++              UIApplication.shared.applicationState == .active else {
++            return
++        }
++        let presentation = context.context.sharedContext.currentPresentationData.with { $0 }
++        let name = peer.displayTitle(strings: presentation.strings, displayOrder: presentation.nameDisplayOrder)
++        let text = "Switched to **\(escapedPlaintextForMarkdown(name))**"
++        let notice = UndoOverlayController(
++            presentationData: presentation,
++            content: .peers(context: context.context, peers: [peer], title: nil, text: text, customUndoText: nil),
++            position: .bottom,
++            animateInAsReplacement: !UIAccessibility.isReduceMotionEnabled,
++            appearance: .init(bottomInset: tabBarSystemBarThickness),
++            action: { _ in return false }
++        )
++        self.accountSwitchNotice = notice
++        self.mainWindow.presentInGlobalOverlay(notice)
++    }
++
+     private var contextValue: AuthorizedApplicationContext?
+     private let context = Promise<AuthorizedApplicationContext?>()
+     private let contextDisposable = MetaDisposable()
+@@ -708,6 +743,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         }
+         
+         let isUITest = CommandLine.arguments.contains("--ui-test")
++        let usesTestServer = isUITest || CommandLine.arguments.contains("--test-server")
+ 
+         let rootPath: String
+         if isUITest {
+@@ -1099,12 +1135,14 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             return true
+         }
+ 
+-        let pushRegistry = PKPushRegistry(queue: .main)
+-        if #available(iOS 9.0, *) {
+-            pushRegistry.desiredPushTypes = Set([.voIP])
++        if !OfflinePreview.isEnabled {
++            let pushRegistry = PKPushRegistry(queue: .main)
++            if #available(iOS 9.0, *) {
++                pushRegistry.desiredPushTypes = Set([.voIP])
++            }
++            self.pushRegistry = pushRegistry
++            pushRegistry.delegate = self
+         }
+-        self.pushRegistry = pushRegistry
+-        pushRegistry.delegate = self
+ 
+         self.accountManagerState = extractAccountManagerState(records: accountManager._internalAccountRecordsSync())
+         let _ = (accountManager.accountRecords()
+@@ -1119,7 +1157,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             }
+         }
+         
+-        let sharedContextSignal = currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle)
++        let sharedContextSignal = OfflinePreview.prepareAccounts(accountManager: accountManager)
++        |> mapToSignal { _ in currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle) }
+         |> map { initialPresentationDataAndSettings -> (AccountManager, InitialPresentationDataAndSettings) in
+             return (accountManager, initialPresentationDataAndSettings)
+         }
+@@ -1155,7 +1194,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+                         self.mainWindow.coveringView = nil
+                     }
+                 }
+-            }, appDelegate: self, testingEnvironment: isUITest)
++            }, appDelegate: self, testingEnvironment: usesTestServer)
+             navigationBarOverflowMenuPresenter = { [weak sharedContext] sourceView, items in
+                 guard let sharedContext, let mainWindow = sharedContext.mainWindow else {
+                     return
+@@ -1514,8 +1553,25 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+                     print("Launch to ready took \((CFAbsoluteTimeGetCurrent() - launchStartTime) * 1000.0) ms")
+ 
+                     self.mainWindow.debugAction = nil
+-                    self.mainWindow.viewController = context.rootController
+-                    
++                    let pending = self.pendingAccountTransition
++                    self.pendingAccountTransition = nil
++                    if let pending, pending.id == context.context.account.id, !firstTime {
++                        self.mainWindow.viewController = context.rootController
++                        let showNotice = { [weak delegate = self, weak applicationContext = context] in
++                            guard let delegate, let applicationContext else { return }
++                            delegate.showAccountSwitchNotice(context: applicationContext, peer: pending.peer)
++                        }
++                        if let transition = self.accountTransition {
++                            transition.reveal(context.rootController.view, completion: showNotice)
++                        } else {
++                            showNotice()
++                        }
++                    } else {
++                        self.accountTransition?.cancelTransition()
++                        self.accountSwitchNotice?.dismiss()
++                        self.mainWindow.viewController = context.rootController
++                    }
++
+                     #if DEBUG
+                     if firstTime {
+                         self.runCommentsCacheResetLaunchArguments(context: context.context)
+@@ -1547,6 +1603,9 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+                     }))
+                 }))
+             } else {
++                self.pendingAccountTransition = nil
++                self.accountTransition?.cancelTransition()
++                self.accountSwitchNotice?.dismiss()
+                 self.mainWindow.viewController = nil
+                 self.mainWindow.topLevelOverlayControllers = []
+                 contextReadyDisposable.set(nil)
+@@ -1776,7 +1835,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             })
+         }
+         
+-        if #available(iOS 12.0, *) {
++        if #available(iOS 12.0, *), !OfflinePreview.isEnabled {
+             UIApplication.shared.registerForRemoteNotifications()
+         }
+         
+@@ -1842,7 +1901,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             if case .internal = context.sharedContext.applicationBindings.appBuildType {
+                 defaultAutoBenchmarkReflectors = true
+             }
+-            if context.sharedContext.immediateExperimentalUISettings.autoBenchmarkReflectors ?? defaultAutoBenchmarkReflectors {
++            if !OfflinePreview.isEnabled, context.sharedContext.immediateExperimentalUISettings.autoBenchmarkReflectors ?? defaultAutoBenchmarkReflectors {
+                 reflectorBenchmarkDisposable.set((context.sharedContext.applicationBindings.applicationInForeground
+                 |> distinctUntilChanged
+                 |> deliverOnMainQueue).startStrict(next: { value in
+@@ -1933,6 +1992,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+     private var backgroundUploadResultSubscribers: [String: Bag<(String?) -> Void>] = [:]
+     
+     func uploadInBackround(postbox: Postbox, resource: MediaResource) -> Signal<String?, NoError> {
++        guard !OfflinePreview.isEnabled else { return .single(nil) }
+         let baseAppBundleId = Bundle.main.bundleIdentifier!
+         let session = self.urlSession(identifier: "\(baseAppBundleId).backroundSession")
+         
+@@ -3375,6 +3435,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+     }
+     
+     func requestNotificationTokenInvalidation() {
++        guard !OfflinePreview.isEnabled else { return }
+         UIApplication.shared.unregisterForRemoteNotifications()
+         DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 1.0, execute: {
+             UIApplication.shared.registerForRemoteNotifications()
+@@ -3382,6 +3443,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+     }
+     
+     private func registerForNotifications(context: AccountContextImpl, authorize: Bool = true, completion: @escaping (Bool) -> Void = { _ in }) {
++        guard !OfflinePreview.isEnabled else {
++            completion(false)
++            return
++        }
+         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+         let _ = (context.sharedContext.accountManager.transaction { transaction -> Bool in
+             let settings = transaction.getSharedData(ApplicationSpecificSharedDataKeys.inAppNotificationSettings)?.get(InAppNotificationSettings.self) ?? InAppNotificationSettings.defaultSettings
+@@ -3516,7 +3581,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+                 }
+             }
+             |> deliverOnMainQueue).start(next: { sharedContext, urlString in
+-                guard buildConfig.isInternalBuild || sharedContext.sharedContext.immediateExperimentalUISettings.enableUpdates else {
++                guard !OfflinePreview.isEnabled, buildConfig.isInternalBuild || sharedContext.sharedContext.immediateExperimentalUISettings.enableUpdates else {
+                     return
+                 }
+                 guard let url = urlString.flatMap({ URL(string: $0) }) else {
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+index 36e9aaa02cd323f4d9ac9bc7d84c24779b534bda..bb73b6325ff1baf710ec8d224c89369542efe75b 100644
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -262,11 +262,24 @@ final class AuthorizedApplicationContext {
+         }
+         if let tabsController = self.rootController.viewControllers.first as? TabBarController, !tabsController.controllers.isEmpty, tabsController.selectedIndex >= 0 {
+             let controller = tabsController.controllers[tabsController.selectedIndex]
++            // Prepare the selected page just as a tap on its tab would. Attaching the
++            // whole bar here would register image listeners while avatars are updating.
++            if controller !== self.rootController.chatListController,
++               let previous = mainWindow.viewController as? TelegramRootController,
++               let layout = previous.rootTabController?.currentController?.currentlyAppliedLayout {
++                controller.containerLayoutUpdated(layout, transition: .immediate)
++            }
+             let combinedReady = combineLatest(tabsController.ready.get(), controller.ready.get())
+             |> map { $0 && $1 }
+             |> filter { $0 }
+             |> take(1)
+-            self.isReady.set(combinedReady)
++            if controller !== self.rootController.chatListController {
++                // Some pages finish loading only after presentation. Bound the wait
++                // to the outgoing card's shrink so a stalled page cannot block a switch.
++                self.isReady.set(combinedReady |> timeout(AccountSwitchTransition.shrinkDuration, queue: .mainQueue(), alternate: .single(true)))
++            } else {
++                self.isReady.set(combinedReady)
++            }
+         } else {
+             self.isReady.set(.single(true))
+         }
+@@ -605,7 +618,7 @@ final class AuthorizedApplicationContext {
+             }
+         }))
+         
+-        if #available(iOS 10.0, *) {
++        if #available(iOS 10.0, *), !OfflinePreview.isEnabled {
+             let permissionsPosition = ValuePromise(0, ignoreRepeated: true)
+             self.permissionsDisposable.set((combineLatest(queue: .mainQueue(), requiredPermissions(context: context), permissionUISplitTest(postbox: context.account.postbox), permissionsPosition.get(), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .contacts)!), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .notifications)!), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .cellularData)!))
+             |> deliverOnMainQueue).start(next: { [weak self] required, splitTest, position, contactsPermissionWarningNotice, notificationsPermissionWarningNotice, cellularDataPermissionWarningNotice in
+diff --git a/submodules/TelegramUI/Sources/ChatControllerNode.swift b/submodules/TelegramUI/Sources/ChatControllerNode.swift
+index ea9b3ab668867a02f2bade8296db21b88cdae45c..01af17063e0b78a60923c86575a59979cb21f2c1 100644
+--- a/submodules/TelegramUI/Sources/ChatControllerNode.swift
++++ b/submodules/TelegramUI/Sources/ChatControllerNode.swift
+@@ -994,6 +994,24 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+                 }
+                 source = .custom(messages: messages, messageId: MessageId(peerId: PeerId(0), namespace: 0, id: 0), quote: nil, isSavedMusic: false, canReorder: false, richMessageId: nil, loadMore: nil)
+             }
++        } else if OfflinePreview.isEnabled, case let .peer(peerId) = chatLocation {
++            // The seeded history is complete. A remote history fill would wait indefinitely offline.
++            let history = context.account.postbox.aroundMessageHistoryViewForLocation(
++                .peer(peerId: peerId, threadId: nil),
++                anchor: .upperBound,
++                ignoreMessagesInTimestampRange: nil,
++                ignoreMessageIds: [],
++                count: 100,
++                trackHoles: false,
++                clipHoles: false,
++                fixedCombinedReadStates: nil,
++                topTaggedMessageIdNamespaces: [],
++                tag: nil,
++                appendMessagesFromTheSameGroup: false,
++                namespaces: .not(Namespaces.Message.allNonRegular),
++                orderStatistics: []
++            )
++            source = .customView(historyView: history |> map { view, update, _ in (view, update) })
+         } else if case .customChatContents = chatLocation {
+             if case let .customChatContents(customChatContents) = subject {
+                 source = .customView(historyView: customChatContents.historyView)
+diff --git a/submodules/TelegramUI/Sources/SharedAccountContext.swift b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+index 6182073cca8334142f9da00c7d9ca1e54567820e..5abb0efb2fcc07a8ff9e50248c72b2052292e835 100644
+--- a/submodules/TelegramUI/Sources/SharedAccountContext.swift
++++ b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+@@ -300,7 +300,14 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+     
+     private var accountUserInterfaceInUseContexts: [AccountRecordId: AccountUserInterfaceInUseContext] = [:]
+     
+-    var switchingData: (settingsController: (SettingsController & ViewController)?, chatListController: ChatListController?, chatListBadge: String?, chatListBadgeAccessibilityValue: String?) = (nil, nil, nil, nil)
++    struct SwitchingData {
++        var accountId: AccountRecordId?
++        var tab: TelegramRootController.Tab = .chats
++        var settingsController: (SettingsController & ViewController)?
++        var chatListBadge: String?
++        var chatListBadgeAccessibilityValue: String?
++    }
++    var switchingData = SwitchingData()
+     
+     private let _currentPresentationData: Atomic<PresentationData>
+     public var currentPresentationData: Atomic<PresentationData> {
+@@ -422,7 +429,7 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+                 
+         if applicationBindings.isMainApp {
+             self.locationManager = DeviceLocationManager(queue: Queue.mainQueue())
+-            self.contactDataManager = DeviceContactDataManagerImpl(accountManager: accountManager)
++            self.contactDataManager = OfflinePreview.isEnabled ? nil : DeviceContactDataManagerImpl(accountManager: accountManager)
+         } else {
+             self.locationManager = nil
+             self.contactDataManager = nil
+@@ -738,6 +745,9 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+                         switch result {
+                             case let .authorized(account):
+                                 setupAccount(account, fetchCachedResourceRepresentation: fetchCachedResourceRepresentation, transformOutgoingMessageMedia: transformOutgoingMessageMedia)
++                                #if targetEnvironment(simulator)
++                                OfflinePreview.loadPreviewMedia(for: account, render: renderPreviewAvatar)
++                                #endif
+                                 let engine = TelegramEngine(account: account)
+                                 return combineLatest(
+                                     engine.data.get(
+@@ -2072,20 +2082,32 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+     }
+     
+     public func beginNewAuth(testingEnvironment: Bool) {
++        guard !OfflinePreview.isEnabled else { return }
+         let _ = self.accountManager.transaction({ transaction -> Void in
+             let _ = transaction.createAuth([.environment(AccountEnvironmentAttribute(environment: testingEnvironment ? .test : .production))])
+         }).start()
+     }
+     
++    public func switchToAccountFromTab(id: AccountRecordId, peer: EnginePeer) {
++        guard let active = self.activeAccountsValue, active.primary?.account.id != id,
++              active.accounts.contains(where: { $0.0 == id }) else {
++            return
++        }
++        self.appDelegate?.beginAccountTransition(id: id, peer: peer)
++        self.switchToAccount(id: id)
++    }
++
+     public func switchToAccount(id: AccountRecordId, fromSettingsController settingsController: ViewController? = nil, withChatListController chatListController: ViewController? = nil) {
+         if self.activeAccountsValue?.primary?.account.id == id {
+             return
+         }
+         
+         assert(Queue.mainQueue().isCurrent())
++        var selectedTab = TelegramRootController.Tab.chats
+         var chatsBadge: String?
+         var chatsBadgeAccessibilityValue: String?
+         if let rootController = self.mainWindow?.viewController as? TelegramRootController {
++            selectedTab = rootController.selectedTab
+             if let tabsController = rootController.viewControllers.first as? TabBarController {
+                 for controller in tabsController.controllers {
+                     if let controller = controller as? ChatListController {
+@@ -2103,7 +2125,11 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+                 }
+             }
+         }
+-        self.switchingData = (settingsController as? (ViewController & SettingsController), chatListController as? ChatListController, chatsBadge, chatsBadgeAccessibilityValue)
++        self.switchingData = SwitchingData(
++            accountId: id, tab: settingsController != nil ? .settings : (chatListController != nil ? .chats : selectedTab),
++            settingsController: settingsController as? (ViewController & SettingsController),
++            chatListBadge: chatsBadge, chatListBadgeAccessibilityValue: chatsBadgeAccessibilityValue
++        )
+         
+         let _ = self.accountManager.transaction({ transaction -> Bool in
+             if transaction.getCurrent()?.0 != id {
+@@ -2114,7 +2140,7 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+             }
+         }).start(next: { value in
+             if !value {
+-                self.switchingData = (nil, nil, nil, nil)
++                self.switchingData = .init()
+             }
+         })
+     }
+@@ -5775,3 +5801,26 @@ private func makeChatMessageFeedItemTheme(_ theme: PresentationTheme) -> Present
+     )
+     return theme.withUpdated(chat: theme.chat.withUpdated(message: message))
+ }
++
++#if targetEnvironment(simulator)
++private func renderPreviewAvatar(_ emoji: String, _ palette: Int) -> Data? {
++    let colors: [(UInt32, UInt32)] = [
++        (0x78d5ff, 0x3471dc), (0xffcc79, 0xf26850), (0xc3acff, 0x7062cf),
++        (0x9ee6ad, 0x389990), (0xffb3cc, 0xbe5195), (0x76dedb, 0x4067a4)
++    ]
++    let (top, bottom) = colors[palette % colors.count]
++    let format = UIGraphicsImageRendererFormat()
++    format.scale = 1
++    format.opaque = true
++    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256), format: format)
++    return renderer.jpegData(withCompressionQuality: 0.94) { context in
++        let stops = [UIColor(rgb: top).cgColor, UIColor(rgb: bottom).cgColor] as CFArray
++        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: stops, locations: nil) {
++            context.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 96, y: 256), options: [.drawsAfterEndLocation])
++        }
++        let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 148)]
++        let size = (emoji as NSString).size(withAttributes: attributes)
++        (emoji as NSString).draw(at: CGPoint(x: (256 - size.width) / 2, y: (256 - size.height) / 2), withAttributes: attributes)
++    }
++}
++#endif
+diff --git a/submodules/TelegramUI/Sources/TelegramRootController.swift b/submodules/TelegramUI/Sources/TelegramRootController.swift
+index 66e74ffebe12e295a3f297687ff5eff0853a9bf4..deb86cbdb599e4e7d7d44a20a74d67f38b3f487d 100644
+--- a/submodules/TelegramUI/Sources/TelegramRootController.swift
++++ b/submodules/TelegramUI/Sources/TelegramRootController.swift
+@@ -203,6 +203,19 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+         super.containerLayoutUpdated(layout, transition: transition)
+     }
+     
++    enum Tab {
++        case contacts, calls, news, chats, settings
++    }
++
++    var selectedTab: Tab {
++        guard let current = (self.rootTabController as? TabBarControllerImpl)?.doubleTapSource ?? self.rootTabController?.currentController else { return .chats }
++        if current === self.contactsController { return .contacts }
++        if current === self.callListController { return .calls }
++        if current === self.newsController { return .news }
++        if current === self.accountSettingsController { return .settings }
++        return .chats
++    }
++
+     public func addRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
+         let tabBarController = TabBarControllerImpl(theme: self.presentationData.theme, strings: self.presentationData.strings)
+         tabBarController.navigationPresentation = .master
+@@ -222,33 +235,20 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+         // Created even when hidden, like the calls tab: `updateRootControllers` shows and hides it.
+         let newsController = NewsScreen(context: self.context)
+         
+-        var controllers: [ViewController] = []
+-        
+         let contactsController = ContactsController(context: self.context)
+         contactsController.switchToChatsController = {  [weak self] in
+             self?.openChatsController(activateSearch: false)
+         }
+-        if !showNewsTab {
+-            controllers.append(contactsController)
+-        }
+-        
+-        if showCallsTab {
+-            controllers.append(callListController)
+-        }
+-        if showNewsTab {
+-            controllers.append(newsController)
+-        }
+-        controllers.append(chatListController)
+-        
+-        var restoreSettignsController: (ViewController & SettingsController)?
++        var selectedTab = Tab.chats
+         if let sharedContext = self.context.sharedContext as? SharedAccountContextImpl {
+-            restoreSettignsController = sharedContext.switchingData.settingsController
+-        }
+-        restoreSettignsController?.updateContext(context: self.context)
+-        if let sharedContext = self.context.sharedContext as? SharedAccountContextImpl {
+-            sharedContext.switchingData = (nil, nil, nil, nil)
++            let switching = sharedContext.switchingData
++            switching.settingsController?.updateContext(context: self.context)
++            if switching.accountId == self.context.account.id {
++                selectedTab = switching.tab
++            }
++            sharedContext.switchingData = .init()
+         }
+-        
++
+         // Settings v2 (`SettingsScreen`) when the process latched it (`SharedAccountContextImpl.latchSettingsV2`), else
+         // today's tab.
+         let accountSettingsController: PeerInfoScreen
+@@ -267,45 +267,39 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+             }
+             strongSelf.pushViewController(debugController(sharedContext: strongSelf.context.sharedContext, context: strongSelf.context))
+         }
+-        controllers.append(accountSettingsController)
+-                
+-        let chatsIndex = controllers.firstIndex(where: { $0 === chatListController }) ?? 0
+-        tabBarController.setControllers(controllers, selectedIndex: restoreSettignsController != nil ? (controllers.count - 1) : chatsIndex)
+-        
+         self.contactsController = contactsController
+         self.callListController = callListController
+         self.newsController = newsController
+         self.chatListController = chatListController
+         self.accountSettingsController = accountSettingsController
+         self.rootTabController = tabBarController
++        self.setTabs(showCallsTab: showCallsTab, showNewsTab: showNewsTab, selected: selectedTab)
+         self.pushViewController(tabBarController, animated: false)
+     }
+         
+     public func updateRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
+-        guard let rootTabController = self.rootTabController as? TabBarControllerImpl else {
+-            return
+-        }
+-        var controllers: [ViewController] = []
+-        if !showNewsTab {
+-            controllers.append(self.contactsController!)
+-        }
+-        if showCallsTab {
+-            controllers.append(self.callListController!)
+-        }
+-        if showNewsTab, let newsController = self.newsController {
+-            controllers.append(newsController)
+-        }
+-        controllers.append(self.chatListController!)
+-        controllers.append(self.accountSettingsController!)
++        self.setTabs(showCallsTab: showCallsTab, showNewsTab: showNewsTab, selected: self.selectedTab)
++    }
+ 
+-        // A removed selected tab would otherwise fall back to index 0 (Contacts): select Chats instead.
+-        var selectedIndex: Int?
+-        if let currentController = rootTabController.currentController, !controllers.contains(where: { $0 === currentController }) {
+-            selectedIndex = controllers.firstIndex(where: { $0 === self.chatListController })
+-        }
+-        rootTabController.setControllers(controllers, selectedIndex: selectedIndex)
++    private func setTabs(showCallsTab: Bool, showNewsTab: Bool, selected: Tab) {
++        guard let rootTabController = self.rootTabController, let chats = self.chatListController, let settings = self.accountSettingsController else { return }
++        var tabs: [(Tab, ViewController)] = []
++        if !showNewsTab, let contacts = self.contactsController {
++            tabs.append((.contacts, contacts))
++        }
++        if showCallsTab, let calls = self.callListController {
++            tabs.append((.calls, calls))
++        }
++        if showNewsTab, let news = self.newsController {
++            tabs.append((.news, news))
++        }
++        let chatsIndex = tabs.count
++        tabs.append((.chats, chats))
++        tabs.append((.settings, settings))
++        // Availability can differ between accounts. Never restore by the old index.
++        rootTabController.setControllers(tabs.map { $0.1 }, selectedIndex: tabs.firstIndex { $0.0 == selected } ?? chatsIndex)
+     }
+-    
++
+     public func openChatsController(activateSearch: Bool, filter: ChatListSearchFilter = .chats, query: String? = nil) {
+         guard let rootTabController = self.rootTabController else {
+             return

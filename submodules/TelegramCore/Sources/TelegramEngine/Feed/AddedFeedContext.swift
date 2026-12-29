@@ -40,6 +40,14 @@ struct AddedFeedServices {
 /// One `feed.getFeed` page, stored and grouped (newest first). nil on a network error.
 private func fetchAddedFeedPage(services: AddedFeedServices, filterId: Int32, offsetToMaxRead: Bool, offsetPosition: EngineFeedPosition?, addOffset: Int32, limit: Int32) -> Signal<AddedFeedPage?, NoError> {
 #if TELEGRAM_NEWS_FEED_API
+#if targetEnvironment(simulator)
+    if OfflinePreview.isEnabled {
+        return services.postbox.transaction { transaction -> AddedFeedPage? in
+            let entries = OfflinePreview.newsEntries(transaction: transaction, limit: limit)
+            return AddedFeedPage(entries: entries, readMaxPosition: nil)
+        }
+    }
+#endif
     var flags: Int32 = 0
     if offsetPosition != nil {
         flags |= 1 << 0
@@ -112,6 +120,13 @@ final class AddedFeedContextImpl {
 
         let cacheEntryId = addedFeedCacheEntryId(filterId: filterId)
         self.cacheDisposable.set((services.postbox.transaction { transaction -> CachedAddedFeed? in
+            #if targetEnvironment(simulator)
+            // The preview already has every post. Resolve them before the first frame.
+            if OfflinePreview.isEnabled {
+                let entries = OfflinePreview.newsEntries(transaction: transaction, limit: addedFeedInitialPageLimit)
+                return CachedAddedFeed(entries: entries, readMaxPosition: nil)
+            }
+            #endif
             return transaction.retrieveItemCacheEntry(id: cacheEntryId)?.get(CachedAddedFeed.self)
         }
         |> deliverOn(queue)).start(next: { [weak self] cached in

@@ -673,6 +673,15 @@ def build(bazel, arguments):
 
     bazel_command_line.set_split_swiftmodules(arguments.enableParallelSwiftmoduleGeneration)
 
+    if arguments.simulatorPreview:
+        if arguments.configuration != 'debug_sim_arm64' or not arguments.xcodeManagedCodesigning:
+            raise ValueError('Simulator preview requires debug_sim_arm64 and --xcodeManagedCodesigning')
+        bazel_command_line.set_disable_provisioning_profiles()
+        bazel_command_line.common_build_args.append('--//Telegram:disableExtensions')
+        dist = os.path.abspath('build-input/dist')
+        if os.path.isdir(dist):
+            bazel_command_line.common_build_args.append('--distdir=' + dist)
+
     bazel_command_line.invoke_build()
 
     # App Store review rejects a non-public libicucore function, and nothing before it does (ICUImportCheck.py).
@@ -1094,6 +1103,8 @@ if __name__ == '__main__':
         metavar='number'
     )
     add_project_and_build_common_arguments(buildParser)
+    buildParser.add_argument('--simulatorPreview', action='store_true',
+                             help='Build the simulator preview without signing profiles or extensions.')
     buildParser.add_argument(
         '--configuration',
         choices=[

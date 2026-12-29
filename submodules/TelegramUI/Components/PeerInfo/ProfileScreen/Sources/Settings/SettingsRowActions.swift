@@ -26,7 +26,7 @@ extension SettingsScreen {
                 return
             }
             #endif
-            self.switchToAccount(id: id)
+            self.switchToAccountFromProfile(id: id)
         case let .dismissSuggestion(suggestion):
             #if DEBUG
             if settingsV2DebugFakeRows {
@@ -38,12 +38,6 @@ extension SettingsScreen {
         case let .openBot(bot):
             self.openBotApp(bot)
         }
-    }
-
-    /// Today's: stops the accounts' updates (the tab is about to be rebuilt for the other account) and switches.
-    func switchToAccount(id: AccountRecordId) {
-        self.accountsAndPeers.set(.never())
-        self.context.sharedContext.switchToAccount(id: id, fromSettingsController: nil, withChatListController: nil)
     }
 
     /// Today's account menu: that account's chat list as the preview; Mark All As Read while it has unread chats, Log Out.

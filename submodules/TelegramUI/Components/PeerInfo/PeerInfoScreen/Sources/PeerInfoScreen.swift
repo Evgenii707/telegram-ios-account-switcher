@@ -676,7 +676,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                 self?.openPaymentMethod()
             },
             switchToAccount: { [weak self] accountId in
-                self?.switchToAccount(id: accountId)
+                self?.controller?.switchToAccountFromProfile(id: accountId)
             },
             logoutAccount: { [weak self] accountId in
                 self?.logoutAccount(id: accountId)
@@ -6989,7 +6989,7 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
                 if accountTabBarAvatarBadge > 0 {
                     otherAccountsBadge = compactNumericCountString(Int(accountTabBarAvatarBadge), decimalSeparator: presentationData.dateTimeFormat.decimalSeparator)
                 }
-                let hasWarning = notificationsWarning || phoneNumberWarning || passwordWarning
+                let hasWarning = !OfflinePreview.isEnabled && (notificationsWarning || phoneNumberWarning || passwordWarning)
                 // The numeric badge of the other accounts is read as it shows; the warning mark is not.
                 return (presentationData.strings.Settings_Title, accountTabBarAvatar?.0 ?? icon, accountTabBarAvatar?.1 ?? icon, hasWarning ? "!" : otherAccountsBadge, hasWarning ? presentationData.strings.VoiceOver_TabBar_AttentionRequired : nil, accountTabBarAvatar != nil, presentationData.reduceMotion)
             }
@@ -7368,17 +7368,23 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
     }
     
     override public func tabBarItemHasDoubleTapAction() -> Bool {
-        return false
+        return self.accountsAndPeersValue?.1.isEmpty == false
     }
-    
+
     override public func tabBarItemPerformDoubleTapAction() {
-        guard let (maybePrimary, other) = self.accountsAndPeersValue, let _ = maybePrimary else {
+        guard let next = self.accountsAndPeersValue?.1.first else { return }
+        self.switchToAccountFromProfile(id: next.0.account.id)
+    }
+
+    fileprivate func switchToAccountFromProfile(id: AccountRecordId) {
+        guard let (primary, other) = self.accountsAndPeersValue, primary != nil,
+              let next = other.first(where: { $0.0.account.id == id }) else {
             return
         }
-        for account in other {
-            self.controllerNode.switchToAccount(id: account.0.account.id)
-            break
-        }
+        // The departing card is live. Keep its avatar and other-account rows
+        // on this profile while the incoming Settings screen subscribes.
+        self.accountsAndPeers.set(.never())
+        self.context.sharedContext.switchToAccountFromTab(id: next.0.account.id, peer: next.1)
     }
     
     override public func tabBarItemContextAction(sourceView: ContextExtractedContentContainingView, gesture: ContextGesture) {
@@ -7400,15 +7406,9 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
         })))
         
         
-        //let avatarSize = CGSize(width: 28.0, height: 28.0)
-        
         items.append(.custom(AccountPeerContextItem(context: self.context, account: self.context.account, peer: primary.1, action: { _, f in
             f(.default)
         }), true))
-        
-        /*items.append(.action(ContextMenuActionItem(text: primary.1.displayTitle(strings: strings, displayOrder: presentationData.nameDisplayOrder), icon: { _ in nil }, iconSource: ContextMenuActionItemIconSource(size: avatarSize, signal: peerAvatarCompleteImage(account: primary.0.account, peer: primary.1, size: avatarSize)), action: { _, f in
-            f(.default)
-        })))*/
         
         if !other.isEmpty {
             items.append(.separator)
@@ -7417,19 +7417,9 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
         for account in other {
             let id = account.0.account.id
             items.append(.custom(AccountPeerContextItem(context: self.context, account: account.0.account, peer: account.1, action: { [weak self] _, f in
-                guard let strongSelf = self else {
-                    return
-                }
-                strongSelf.controllerNode.switchToAccount(id: id)
                 f(.dismissWithoutContent)
+                self?.switchToAccountFromProfile(id: id)
             }), true))
-            /*items.append(.action(ContextMenuActionItem(text: account.1.displayTitle(strings: strings, displayOrder: presentationData.nameDisplayOrder), badge: account.2 != 0 ? ContextMenuActionBadge(value: "\(account.2)", color: .accent) : nil, icon: { _ in nil }, iconSource: ContextMenuActionItemIconSource(size: avatarSize, signal: peerAvatarCompleteImage(account: account.0.account, peer: account.1, size: avatarSize)), action: { [weak self] _, f in
-                guard let strongSelf = self else {
-                    return
-                }
-                strongSelf.controllerNode.switchToAccount(id: id)
-                f(.dismissWithoutContent)
-            })))*/
         }
         
         let controller = makeContextController(presentationData: self.presentationData, source: .reference(SettingsTabBarContextReferenceContentSource(controller: self, sourceView: sourceView)), items: .single(ContextController.Items(content: .list(items))), recognizer: nil, gesture: gesture)

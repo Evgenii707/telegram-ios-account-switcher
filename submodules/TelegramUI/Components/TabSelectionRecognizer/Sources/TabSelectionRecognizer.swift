@@ -2,6 +2,9 @@ import Foundation
 import UIKit
 
 public final class TabSelectionRecognizer: UIGestureRecognizer {
+    /// Event time is independent of main-thread work performed when selecting a tab.
+    public private(set) var touchTimestamp: TimeInterval = 0.0
+
     private var initialLocation: CGPoint?
     private var currentLocation: CGPoint?
     
@@ -27,12 +30,14 @@ public final class TabSelectionRecognizer: UIGestureRecognizer {
         }
         self.currentLocation = self.initialLocation
         
+        self.touchTimestamp = event.timestamp
         self.state = .began
     }
     
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesEnded(touches, with: event)
         
+        self.touchTimestamp = event.timestamp
         self.state = .ended
     }
     

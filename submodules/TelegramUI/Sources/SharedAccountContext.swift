@@ -300,7 +300,14 @@ public final class SharedAccountContextImpl: SharedAccountContext {
     
     private var accountUserInterfaceInUseContexts: [AccountRecordId: AccountUserInterfaceInUseContext] = [:]
     
-    var switchingData: (settingsController: (SettingsController & ViewController)?, chatListController: ChatListController?, chatListBadge: String?, chatListBadgeAccessibilityValue: String?) = (nil, nil, nil, nil)
+    struct SwitchingData {
+        var accountId: AccountRecordId?
+        var tab: TelegramRootController.Tab = .chats
+        var settingsController: (SettingsController & ViewController)?
+        var chatListBadge: String?
+        var chatListBadgeAccessibilityValue: String?
+    }
+    var switchingData = SwitchingData()
     
     private let _currentPresentationData: Atomic<PresentationData>
     public var currentPresentationData: Atomic<PresentationData> {
@@ -422,7 +429,7 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                 
         if applicationBindings.isMainApp {
             self.locationManager = DeviceLocationManager(queue: Queue.mainQueue())
-            self.contactDataManager = DeviceContactDataManagerImpl(accountManager: accountManager)
+            self.contactDataManager = OfflinePreview.isEnabled ? nil : DeviceContactDataManagerImpl(accountManager: accountManager)
         } else {
             self.locationManager = nil
             self.contactDataManager = nil
@@ -738,6 +745,9 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                         switch result {
                             case let .authorized(account):
                                 setupAccount(account, fetchCachedResourceRepresentation: fetchCachedResourceRepresentation, transformOutgoingMessageMedia: transformOutgoingMessageMedia)
+                                #if targetEnvironment(simulator)
+                                OfflinePreview.loadPreviewMedia(for: account, render: renderPreviewAvatar)
+                                #endif
                                 let engine = TelegramEngine(account: account)
                                 return combineLatest(
                                     engine.data.get(
@@ -2072,20 +2082,32 @@ public final class SharedAccountContextImpl: SharedAccountContext {
     }
     
     public func beginNewAuth(testingEnvironment: Bool) {
+        guard !OfflinePreview.isEnabled else { return }
         let _ = self.accountManager.transaction({ transaction -> Void in
             let _ = transaction.createAuth([.environment(AccountEnvironmentAttribute(environment: testingEnvironment ? .test : .production))])
         }).start()
     }
     
+    public func switchToAccountFromTab(id: AccountRecordId, peer: EnginePeer) {
+        guard let active = self.activeAccountsValue, active.primary?.account.id != id,
+              active.accounts.contains(where: { $0.0 == id }) else {
+            return
+        }
+        self.appDelegate?.beginAccountTransition(id: id, peer: peer)
+        self.switchToAccount(id: id)
+    }
+
     public func switchToAccount(id: AccountRecordId, fromSettingsController settingsController: ViewController? = nil, withChatListController chatListController: ViewController? = nil) {
         if self.activeAccountsValue?.primary?.account.id == id {
             return
         }
         
         assert(Queue.mainQueue().isCurrent())
+        var selectedTab = TelegramRootController.Tab.chats
         var chatsBadge: String?
         var chatsBadgeAccessibilityValue: String?
         if let rootController = self.mainWindow?.viewController as? TelegramRootController {
+            selectedTab = rootController.selectedTab
             if let tabsController = rootController.viewControllers.first as? TabBarController {
                 for controller in tabsController.controllers {
                     if let controller = controller as? ChatListController {
@@ -2103,7 +2125,11 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                 }
             }
         }
-        self.switchingData = (settingsController as? (ViewController & SettingsController), chatListController as? ChatListController, chatsBadge, chatsBadgeAccessibilityValue)
+        self.switchingData = SwitchingData(
+            accountId: id, tab: settingsController != nil ? .settings : (chatListController != nil ? .chats : selectedTab),
+            settingsController: settingsController as? (ViewController & SettingsController),
+            chatListBadge: chatsBadge, chatListBadgeAccessibilityValue: chatsBadgeAccessibilityValue
+        )
         
         let _ = self.accountManager.transaction({ transaction -> Bool in
             if transaction.getCurrent()?.0 != id {
@@ -2114,7 +2140,7 @@ public final class SharedAccountContextImpl: SharedAccountContext {
             }
         }).start(next: { value in
             if !value {
-                self.switchingData = (nil, nil, nil, nil)
+                self.switchingData = .init()
             }
         })
     }
@@ -5775,3 +5801,26 @@ private func makeChatMessageFeedItemTheme(_ theme: PresentationTheme) -> Present
     )
     return theme.withUpdated(chat: theme.chat.withUpdated(message: message))
 }
+
+#if targetEnvironment(simulator)
+private func renderPreviewAvatar(_ emoji: String, _ palette: Int) -> Data? {
+    let colors: [(UInt32, UInt32)] = [
+        (0x78d5ff, 0x3471dc), (0xffcc79, 0xf26850), (0xc3acff, 0x7062cf),
+        (0x9ee6ad, 0x389990), (0xffb3cc, 0xbe5195), (0x76dedb, 0x4067a4)
+    ]
+    let (top, bottom) = colors[palette % colors.count]
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256), format: format)
+    return renderer.jpegData(withCompressionQuality: 0.94) { context in
+        let stops = [UIColor(rgb: top).cgColor, UIColor(rgb: bottom).cgColor] as CFArray
+        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: stops, locations: nil) {
+            context.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 96, y: 256), options: [.drawsAfterEndLocation])
+        }
+        let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 148)]
+        let size = (emoji as NSString).size(withAttributes: attributes)
+        (emoji as NSString).draw(at: CGPoint(x: (256 - size.width) / 2, y: (256 - size.height) / 2), withAttributes: attributes)
+    }
+}
+#endif

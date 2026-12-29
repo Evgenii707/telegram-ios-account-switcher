@@ -64,11 +64,6 @@ extension PeerInfoScreenNode {
         }
     }
 
-    func switchToAccount(id: AccountRecordId) {
-        self.accountsAndPeers.set(.never())
-        self.context.sharedContext.switchToAccount(id: id, fromSettingsController: nil, withChatListController: nil)
-    }
-    
     func logoutAccount(id: AccountRecordId) {
         let presentationData = self.presentationData
         self.logoutConfirmationDisposable.set(nil)

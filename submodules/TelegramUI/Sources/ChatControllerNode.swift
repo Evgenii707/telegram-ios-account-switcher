@@ -994,6 +994,24 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                 }
                 source = .custom(messages: messages, messageId: MessageId(peerId: PeerId(0), namespace: 0, id: 0), quote: nil, isSavedMusic: false, canReorder: false, richMessageId: nil, loadMore: nil)
             }
+        } else if OfflinePreview.isEnabled, case let .peer(peerId) = chatLocation {
+            // The seeded history is complete. A remote history fill would wait indefinitely offline.
+            let history = context.account.postbox.aroundMessageHistoryViewForLocation(
+                .peer(peerId: peerId, threadId: nil),
+                anchor: .upperBound,
+                ignoreMessagesInTimestampRange: nil,
+                ignoreMessageIds: [],
+                count: 100,
+                trackHoles: false,
+                clipHoles: false,
+                fixedCombinedReadStates: nil,
+                topTaggedMessageIdNamespaces: [],
+                tag: nil,
+                appendMessagesFromTheSameGroup: false,
+                namespaces: .not(Namespaces.Message.allNonRegular),
+                orderStatistics: []
+            )
+            source = .customView(historyView: history |> map { view, update, _ in (view, update) })
         } else if case .customChatContents = chatLocation {
             if case let .customChatContents(customChatContents) = subject {
                 source = .customView(historyView: customChatContents.historyView)

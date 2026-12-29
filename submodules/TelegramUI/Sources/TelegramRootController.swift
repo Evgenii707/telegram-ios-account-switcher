@@ -203,6 +203,19 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         super.containerLayoutUpdated(layout, transition: transition)
     }
     
+    enum Tab {
+        case contacts, calls, news, chats, settings
+    }
+
+    var selectedTab: Tab {
+        guard let current = (self.rootTabController as? TabBarControllerImpl)?.doubleTapSource ?? self.rootTabController?.currentController else { return .chats }
+        if current === self.contactsController { return .contacts }
+        if current === self.callListController { return .calls }
+        if current === self.newsController { return .news }
+        if current === self.accountSettingsController { return .settings }
+        return .chats
+    }
+
     public func addRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
         let tabBarController = TabBarControllerImpl(theme: self.presentationData.theme, strings: self.presentationData.strings)
         tabBarController.navigationPresentation = .master
@@ -222,33 +235,20 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         // Created even when hidden, like the calls tab: `updateRootControllers` shows and hides it.
         let newsController = NewsScreen(context: self.context)
         
-        var controllers: [ViewController] = []
-        
         let contactsController = ContactsController(context: self.context)
         contactsController.switchToChatsController = {  [weak self] in
             self?.openChatsController(activateSearch: false)
         }
-        if !showNewsTab {
-            controllers.append(contactsController)
-        }
-        
-        if showCallsTab {
-            controllers.append(callListController)
-        }
-        if showNewsTab {
-            controllers.append(newsController)
-        }
-        controllers.append(chatListController)
-        
-        var restoreSettignsController: (ViewController & SettingsController)?
+        var selectedTab = Tab.chats
         if let sharedContext = self.context.sharedContext as? SharedAccountContextImpl {
-            restoreSettignsController = sharedContext.switchingData.settingsController
+            let switching = sharedContext.switchingData
+            switching.settingsController?.updateContext(context: self.context)
+            if switching.accountId == self.context.account.id {
+                selectedTab = switching.tab
+            }
+            sharedContext.switchingData = .init()
         }
-        restoreSettignsController?.updateContext(context: self.context)
-        if let sharedContext = self.context.sharedContext as? SharedAccountContextImpl {
-            sharedContext.switchingData = (nil, nil, nil, nil)
-        }
-        
+
         // Settings v2 (`SettingsScreen`) when the process latched it (`SharedAccountContextImpl.latchSettingsV2`), else
         // today's tab.
         let accountSettingsController: PeerInfoScreen
@@ -267,45 +267,39 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             }
             strongSelf.pushViewController(debugController(sharedContext: strongSelf.context.sharedContext, context: strongSelf.context))
         }
-        controllers.append(accountSettingsController)
-                
-        let chatsIndex = controllers.firstIndex(where: { $0 === chatListController }) ?? 0
-        tabBarController.setControllers(controllers, selectedIndex: restoreSettignsController != nil ? (controllers.count - 1) : chatsIndex)
-        
         self.contactsController = contactsController
         self.callListController = callListController
         self.newsController = newsController
         self.chatListController = chatListController
         self.accountSettingsController = accountSettingsController
         self.rootTabController = tabBarController
+        self.setTabs(showCallsTab: showCallsTab, showNewsTab: showNewsTab, selected: selectedTab)
         self.pushViewController(tabBarController, animated: false)
     }
         
     public func updateRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
-        guard let rootTabController = self.rootTabController as? TabBarControllerImpl else {
-            return
-        }
-        var controllers: [ViewController] = []
-        if !showNewsTab {
-            controllers.append(self.contactsController!)
-        }
-        if showCallsTab {
-            controllers.append(self.callListController!)
-        }
-        if showNewsTab, let newsController = self.newsController {
-            controllers.append(newsController)
-        }
-        controllers.append(self.chatListController!)
-        controllers.append(self.accountSettingsController!)
-
-        // A removed selected tab would otherwise fall back to index 0 (Contacts): select Chats instead.
-        var selectedIndex: Int?
-        if let currentController = rootTabController.currentController, !controllers.contains(where: { $0 === currentController }) {
-            selectedIndex = controllers.firstIndex(where: { $0 === self.chatListController })
-        }
-        rootTabController.setControllers(controllers, selectedIndex: selectedIndex)
+        self.setTabs(showCallsTab: showCallsTab, showNewsTab: showNewsTab, selected: self.selectedTab)
     }
-    
+
+    private func setTabs(showCallsTab: Bool, showNewsTab: Bool, selected: Tab) {
+        guard let rootTabController = self.rootTabController, let chats = self.chatListController, let settings = self.accountSettingsController else { return }
+        var tabs: [(Tab, ViewController)] = []
+        if !showNewsTab, let contacts = self.contactsController {
+            tabs.append((.contacts, contacts))
+        }
+        if showCallsTab, let calls = self.callListController {
+            tabs.append((.calls, calls))
+        }
+        if showNewsTab, let news = self.newsController {
+            tabs.append((.news, news))
+        }
+        let chatsIndex = tabs.count
+        tabs.append((.chats, chats))
+        tabs.append((.settings, settings))
+        // Availability can differ between accounts. Never restore by the old index.
+        rootTabController.setControllers(tabs.map { $0.1 }, selectedIndex: tabs.firstIndex { $0.0 == selected } ?? chatsIndex)
+    }
+
     public func openChatsController(activateSearch: Bool, filter: ChatListSearchFilter = .chats, query: String? = nil) {
         guard let rootTabController = self.rootTabController else {
             return

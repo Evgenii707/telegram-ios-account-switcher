@@ -262,11 +262,24 @@ final class AuthorizedApplicationContext {
         }
         if let tabsController = self.rootController.viewControllers.first as? TabBarController, !tabsController.controllers.isEmpty, tabsController.selectedIndex >= 0 {
             let controller = tabsController.controllers[tabsController.selectedIndex]
+            // Prepare the selected page just as a tap on its tab would. Attaching the
+            // whole bar here would register image listeners while avatars are updating.
+            if controller !== self.rootController.chatListController,
+               let previous = mainWindow.viewController as? TelegramRootController,
+               let layout = previous.rootTabController?.currentController?.currentlyAppliedLayout {
+                controller.containerLayoutUpdated(layout, transition: .immediate)
+            }
             let combinedReady = combineLatest(tabsController.ready.get(), controller.ready.get())
             |> map { $0 && $1 }
             |> filter { $0 }
             |> take(1)
-            self.isReady.set(combinedReady)
+            if controller !== self.rootController.chatListController {
+                // Some pages finish loading only after presentation. Bound the wait
+                // to the outgoing card's shrink so a stalled page cannot block a switch.
+                self.isReady.set(combinedReady |> timeout(AccountSwitchTransition.shrinkDuration, queue: .mainQueue(), alternate: .single(true)))
+            } else {
+                self.isReady.set(combinedReady)
+            }
         } else {
             self.isReady.set(.single(true))
         }
@@ -605,7 +618,7 @@ final class AuthorizedApplicationContext {
             }
         }))
         
-        if #available(iOS 10.0, *) {
+        if #available(iOS 10.0, *), !OfflinePreview.isEnabled {
             let permissionsPosition = ValuePromise(0, ignoreRepeated: true)
             self.permissionsDisposable.set((combineLatest(queue: .mainQueue(), requiredPermissions(context: context), permissionUISplitTest(postbox: context.account.postbox), permissionsPosition.get(), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .contacts)!), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .notifications)!), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .cellularData)!))
             |> deliverOnMainQueue).start(next: { [weak self] required, splitTest, position, contactsPermissionWarningNotice, notificationsPermissionWarningNotice, cellularDataPermissionWarningNotice in

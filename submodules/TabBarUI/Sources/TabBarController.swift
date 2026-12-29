@@ -175,6 +175,23 @@ open class TabBarControllerImpl: ViewController, TabBarController {
     }
     
     public var currentController: ViewController?
+
+    private weak var lastTapSource: ViewController?
+    /// The tab visible before the first tap, available only while handling the double tap.
+    public private(set) weak var doubleTapSource: ViewController?
+
+    /// Return the highlight without replacing the departing page. Call the result if the switch is cancelled.
+    public func highlightDoubleTapSource() -> (() -> Void)? {
+        guard let source = self.doubleTapSource, source !== self.currentController,
+              let index = self.controllers.firstIndex(where: { $0 === source }) else {
+            return nil
+        }
+        self.tabBarControllerNode.updateSelectedIndex(index: index)
+        return { [weak self] in
+            guard let self else { return }
+            self.tabBarControllerNode.updateSelectedIndex(index: self.selectedIndex)
+        }
+    }
     
     override public var transitionNavigationBar: NavigationBar? {
         return self.currentController?.navigationBar
@@ -281,6 +298,7 @@ open class TabBarControllerImpl: ViewController, TabBarController {
                     return
                 }
 
+                strongSelf.lastTapSource = strongSelf.currentController
                 let timestamp = CACurrentMediaTime()
                 if strongSelf.debugTapCounter.0 < timestamp - 0.4 {
                     strongSelf.debugTapCounter.0 = timestamp
@@ -354,6 +372,9 @@ open class TabBarControllerImpl: ViewController, TabBarController {
                 return
             }
             if index >= 0 && index < self.tabBarControllerNode.tabBarItems.count {
+                self.pendingControllerDisposable.set(nil)
+                self.doubleTapSource = self.lastTapSource
+                defer { self.doubleTapSource = nil }
                 self.controllers[index].tabBarItemPerformDoubleTapAction()
             }
         }, contextAction: { [weak self] index, view, gesture in

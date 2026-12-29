@@ -2056,7 +2056,10 @@ ios_application(
     resources = [
         ":LaunchScreen",
         #":DefaultAppIcon",
-    ] + ([":WidgetRuntimeExtension_ExtensionPoint"] if telegram_has_widget_runtime_extension else []),
+    ] + ([":WidgetRuntimeExtension_ExtensionPoint"] if telegram_has_widget_runtime_extension else []) + ([
+        "PreviewAvatars/EvgeniiGorbach.jpg",
+        "PreviewAvatars/NimbleFox.png",
+    ] + glob(["PreviewNews/*.jpg"]) if telegram_bundle_id == "org.telegaconcept.Preview" else []),
     frameworks = [
         ":MtProtoKitFramework",
         ":SwiftSignalKitFramework",

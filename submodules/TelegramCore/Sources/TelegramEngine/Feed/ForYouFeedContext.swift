@@ -54,6 +54,13 @@ func requestForYouBatch(
 /// `refresh()`'s batch only.
 private func fetchForYouBatch(account: Account, query: String?, limit: Int32, refresh: Bool) -> Signal<[EngineForYouItem]?, NoError> {
 #if TELEGRAM_NEWS_FEED_API
+#if targetEnvironment(simulator)
+    if OfflinePreview.isEnabled {
+        return account.postbox.transaction { transaction -> [EngineForYouItem]? in
+            return OfflinePreview.newsEntries(transaction: transaction, query: query, limit: limit).map(EngineForYouItem.post)
+        }
+    }
+#endif
     let requestDescription = "getForYou(\(query == nil ? "" : "query, ")\(refresh ? "refresh, " : "")limit: \(limit))"
     return requestForYouBatch(query: query, limit: limit, refresh: refresh, request: { request in
         account.network.request(request)
@@ -121,6 +128,13 @@ private final class ForYouFeedContextImpl {
 
         let entryId = forYouFeedCacheEntryId()
         self.cacheDisposable.set((account.postbox.transaction { transaction -> CachedForYouFeed? in
+            #if targetEnvironment(simulator)
+            // The preview already has every post. Resolve them before the first frame.
+            if OfflinePreview.isEnabled {
+                let entries = OfflinePreview.newsEntries(transaction: transaction, limit: forYouBatchLimit(for: []))
+                return CachedForYouFeed(items: entries.map(EngineForYouItem.post))
+            }
+            #endif
             return transaction.retrieveItemCacheEntry(id: entryId)?.get(CachedForYouFeed.self)
         }
         |> deliverOn(queue)).start(next: { [weak self] cached in

@@ -593,10 +593,15 @@ public final class TabBarComponent: Component {
         private var component: TabBarComponent?
         private weak var state: EmptyComponentState?
 
-        /// Along the bar's axis: where the drag started, where the lens is now, and the item's length.
-        private var selectionGestureState: (start: CGFloat, current: CGFloat, itemLength: CGFloat, itemId: AnyHashable)?
+        private enum SelectionMode {
+            case direct
+            case firstTap
+            case secondTap
+        }
+
+        private var selectionGestureState: (start: CGFloat, current: CGFloat, itemLength: CGFloat, itemId: AnyHashable, mode: SelectionMode)?
         private var overrideSelectedItemId: AnyHashable?
-        private var pendingDoubleTapItem: (id: AnyHashable, previouslySelectedId: AnyHashable?, timer: Foundation.Timer)?
+        private var lastTap: (id: AnyHashable, timestamp: TimeInterval)?
 
         public var currentSearchNode: ASDisplayNode? {
             return self.searchView?.searchBarNode
@@ -693,10 +698,6 @@ public final class TabBarComponent: Component {
             fatalError("init(coder:) has not been implemented")
         }
         
-        deinit {
-            self.pendingDoubleTapItem?.timer.invalidate()
-        }
-        
         public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             return true
         }
@@ -709,11 +710,19 @@ public final class TabBarComponent: Component {
             case .began:
                 if let search = component.search, search.isActive {
                 } else if let location = recognizer.trackedLocation(in: self), let itemId = self.item(at: location), let itemView = self.itemViews[itemId]?.view {
-                    if let pendingDoubleTapItemValue = self.pendingDoubleTapItem, pendingDoubleTapItemValue.id != itemId {
-                        self.pendingDoubleTapItem = nil
-                        pendingDoubleTapItemValue.timer.invalidate()
+                    let lastTap = self.lastTap
+                    self.lastTap = nil
+                    let mode: SelectionMode
+                    if component.items.first(where: { $0.id == itemId })?.doubleTapAction != nil {
+                        if let lastTap, lastTap.id == itemId, recognizer.touchTimestamp - lastTap.timestamp <= 0.25 {
+                            mode = .secondTap
+                        } else {
+                            mode = .firstTap
+                        }
+                    } else {
+                        mode = .direct
                     }
-                    
+
                     let start: CGFloat
                     let itemLength: CGFloat
                     switch component.axis {
@@ -724,14 +733,19 @@ public final class TabBarComponent: Component {
                         start = itemView.frame.minY - 4.0
                         itemLength = itemView.bounds.height
                     }
-                    self.selectionGestureState = (start, start, itemLength, itemId)
+                    self.selectionGestureState = (start, start, itemLength, itemId, mode)
                     self.state?.updated(transition: .spring(duration: 0.4), isLocal: true)
                 }
             case .changed:
                 if let search = component.search, search.isActive {
                 } else if var selectionGestureState = self.selectionGestureState {
                     let translation = recognizer.translation(in: self)
-                    selectionGestureState.current = selectionGestureState.start + (component.axis == .horizontal ? translation.x : translation.y)
+                    let displacement = component.axis == .horizontal ? translation.x : translation.y
+                    if selectionGestureState.mode != .direct {
+                        guard abs(displacement) >= 10.0 else { return }
+                        selectionGestureState.mode = .direct
+                    }
+                    selectionGestureState.current = selectionGestureState.start + displacement
                     if let location = recognizer.trackedLocation(in: self), let itemId = self.item(at: location) {
                         selectionGestureState.itemId = itemId
                     }
@@ -748,42 +762,19 @@ public final class TabBarComponent: Component {
                             return
                         }
                         
-                        var handledDoubleTap = false
-                        if let pendingDoubleTapItemValue = self.pendingDoubleTapItem {
-                            self.pendingDoubleTapItem = nil
-                            pendingDoubleTapItemValue.timer.invalidate()
-                            
-                            if pendingDoubleTapItemValue.id == selectionGestureState.itemId {
-                                handledDoubleTap = true
-                                item.doubleTapAction?()
-                            }
+                        if selectionGestureState.mode == .secondTap, let doubleTap = item.doubleTapAction {
+                            self.itemWithActiveContextGesture = nil
+                            self.contextGestureContainerView.contextGesture?.cancel()
+                            self.state?.updated(transition: .spring(duration: 0.4), isLocal: true)
+                            doubleTap()
+                            return
                         }
-                        
-                        if !handledDoubleTap {
-                            if item.doubleTapAction != nil {
-                                let timer = Foundation.Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false, block: { [weak self] timer in
-                                    guard let self else {
-                                        return
-                                    }
-                                    if let pendingDoubleTapItemValue = self.pendingDoubleTapItem, pendingDoubleTapItemValue.timer === timer {
-                                        self.pendingDoubleTapItem = nil
-                                        
-                                        self.overrideSelectedItemId = pendingDoubleTapItemValue.id
-                                        if let item = component.items.first(where: { $0.id == pendingDoubleTapItemValue.id }) {
-                                            item.action(false)
-                                        }
-                                        
-                                        self.state?.updated(transition: .spring(duration: 0.4), isLocal: true)
-                                    }
-                                })
-                                self.overrideSelectedItemId = selectionGestureState.itemId
-                                item.action(false)
-                                self.pendingDoubleTapItem = (selectionGestureState.itemId, self.overrideSelectedItemId, timer)
-                            } else {
-                                self.overrideSelectedItemId = selectionGestureState.itemId
-                                item.action(false)
-                            }
+                        // The first tap selects immediately. Only a later touch reads its timestamp.
+                        if selectionGestureState.mode == .firstTap {
+                            self.lastTap = (item.id, recognizer.touchTimestamp)
                         }
+                        self.select(item: item)
+                        return
                     }
                     self.state?.updated(transition: .spring(duration: 0.4), isLocal: true)
                 }
@@ -796,7 +787,7 @@ public final class TabBarComponent: Component {
             return super.hitTest(point, with: event)
         }
         
-        /// The tap without the gesture: what activating an item from VoiceOver does.
+        /// Commit a single activation from a tap or VoiceOver.
         private func select(item: Item) {
             self.overrideSelectedItemId = item.id
             item.action(false)
@@ -958,6 +949,7 @@ public final class TabBarComponent: Component {
             }
             let tabsSize = itemsLayout.size
 
+            let isTracking = self.selectionGestureState != nil
             var selectedItemFrame: CGRect?
             for index in 0 ..< component.items.count {
                 let item = component.items[index]
@@ -1060,7 +1052,7 @@ public final class TabBarComponent: Component {
                     itemTransition.setFrame(view: itemComponentView, frame: itemFrame)
                     itemTransition.setPosition(view: selectedItemComponentView, position: itemFrame.center)
                     itemTransition.setBounds(view: selectedItemComponentView, bounds: CGRect(origin: CGPoint(), size: itemFrame.size))
-                    itemTransition.setScale(view: selectedItemComponentView, scale: (self.selectionGestureState != nil && component.isLiftedStateEnabled) ? 1.15 : 1.0)
+                    itemTransition.setScale(view: selectedItemComponentView, scale: (isTracking && component.isLiftedStateEnabled) ? 1.15 : 1.0)
                     
                     if let previousComponent, previousComponent.selectedId != item.id, isItemSelected {
                         itemComponentView.playSelectionAnimation()
@@ -1107,7 +1099,7 @@ public final class TabBarComponent: Component {
                 lensSelectionFrame = CGRect(x: 0.0, y: 0.0, width: 48.0, height: 48.0)
             }
             
-            self.liquidLensView.update(size: lensSize, cornerRadius: component.axis == .vertical ? lensSize.width * 0.5 : nil, selectionOrigin: lensSelectionFrame.origin, selectionSize: lensSelectionFrame.size, inset: 4.0, isDark: component.theme.overallDarkAppearance, isLifted: self.selectionGestureState != nil && component.isLiftedStateEnabled, isCollapsed: isLensCollapsed, transition: transition)
+            self.liquidLensView.update(size: lensSize, cornerRadius: component.axis == .vertical ? lensSize.width * 0.5 : nil, selectionOrigin: lensSelectionFrame.origin, selectionSize: lensSelectionFrame.size, inset: 4.0, isDark: component.theme.overallDarkAppearance, isLifted: isTracking && component.isLiftedStateEnabled, isCollapsed: isLensCollapsed, transition: transition)
 
             var size = tabsSize
 

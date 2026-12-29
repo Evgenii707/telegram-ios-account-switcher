@@ -27,6 +27,21 @@ public enum PeerAvatarImageType {
     case complete
 }
 
+// Fill the inset bounds uniformly. Insetting an already scaled portrait changes its aspect ratio.
+private func drawAvatarImage(_ image: CGImage, in context: CGContext, bounds: CGRect) {
+    if image.width == image.height && bounds.width == bounds.height {
+        context.draw(image, in: bounds)
+        return
+    }
+    let scale = max(bounds.width / CGFloat(image.width), bounds.height / CGFloat(image.height))
+    let width = CGFloat(image.width) * scale
+    let height = CGFloat(image.height) * scale
+    context.saveGState()
+    context.clip(to: bounds)
+    context.draw(image, in: CGRect(x: bounds.midX - width * 0.5, y: bounds.midY - height * 0.5, width: width, height: height))
+    context.restoreGState()
+}
+
 public func peerAvatarImageData(postbox: Postbox, peerReference: PeerReference?, authorOfMessage: MessageReference?, representation: TelegramMediaImageRepresentation?, synchronousLoad: Bool) -> Signal<(Data, PeerAvatarImageType)?, NoError>? {
     if let smallProfileImage = representation {
         let resourceData = postbox.mediaBox.resourceData(smallProfileImage.resource, attemptSynchronously: synchronousLoad)
@@ -230,7 +245,7 @@ public func peerAvatarImage(postbox: Postbox, peerReference: PeerReference?, aut
                                 let imageContextSize = size.width > 200.0 ? CGSize(width: 192.0, height: 192.0) : CGSize(width: 64.0, height: 64.0)
                                 if let imageContext = DrawingContext(size: imageContextSize, scale: 1.0, clear: true) {
                                     imageContext.withFlippedContext { c in
-                                        c.draw(dataImage, in: CGRect(origin: CGPoint(), size: imageContextSize))
+                                        drawAvatarImage(dataImage, in: c, bounds: CGRect(origin: .zero, size: imageContextSize))
                                         
                                         context.setBlendMode(.saturation)
                                         context.setFillColor(UIColor(rgb: 0xffffff, alpha: 1.0).cgColor)
@@ -250,9 +265,7 @@ public func peerAvatarImage(postbox: Postbox, peerReference: PeerReference?, aut
                                 }
                             }
                             
-                            let filledSize = CGSize(width: dataImage.width, height: dataImage.height).aspectFilled(displayDimensions)
-                            
-                            context.draw(dataImage, in: CGRect(origin: CGPoint(x: floor((displayDimensions.width - filledSize.width) / 2.0), y: floor((displayDimensions.height - filledSize.height) / 2.0)), size: filledSize).insetBy(dx: inset, dy: inset))
+                            drawAvatarImage(dataImage, in: context, bounds: CGRect(origin: .zero, size: displayDimensions).insetBy(dx: inset, dy: inset))
                             if blurred {
                                 context.setBlendMode(.normal)
                                 context.setFillColor(UIColor(rgb: 0x000000, alpha: 0.45).cgColor)
@@ -339,7 +352,7 @@ public func peerAvatarImage(postbox: Postbox, peerReference: PeerReference?, aut
                                 context.clear(CGRect(origin: CGPoint(), size: displayDimensions))
                                 context.setBlendMode(.copy)
                                 
-                                context.draw(dataImage, in: CGRect(origin: CGPoint(), size: displayDimensions).insetBy(dx: inset, dy: inset))
+                                drawAvatarImage(dataImage, in: context, bounds: CGRect(origin: .zero, size: displayDimensions).insetBy(dx: inset, dy: inset))
                             } else {
                                 if let emptyColor = emptyColor {
                                     context.clear(CGRect(origin: CGPoint(), size: displayDimensions))

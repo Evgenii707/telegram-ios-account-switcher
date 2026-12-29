@@ -371,14 +371,23 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
     // MARK: - The tab (today's)
 
     override public func tabBarItemHasDoubleTapAction() -> Bool {
-        return false
+        return self.accountsAndPeersValue?.1.isEmpty == false
     }
 
     override public func tabBarItemPerformDoubleTapAction() {
-        guard let (maybePrimary, other) = self.accountsAndPeersValue, maybePrimary != nil, let account = other.first else {
+        guard let next = self.accountsAndPeersValue?.1.first else { return }
+        self.switchToAccountFromProfile(id: next.0.account.id)
+    }
+
+    func switchToAccountFromProfile(id: AccountRecordId) {
+        guard let (primary, other) = self.accountsAndPeersValue, primary != nil,
+              let next = other.first(where: { $0.0.account.id == id }) else {
             return
         }
-        self.switchToAccount(id: account.0.account.id)
+        // The departing card is live. Keep its avatar and other-account rows
+        // on this profile while the incoming Settings screen subscribes.
+        self.accountsAndPeers.set(.never())
+        self.context.sharedContext.switchToAccountFromTab(id: next.0.account.id, peer: next.1)
     }
 
     /// Today's account switcher: Add Account, this account, then the others (a tap switches).
@@ -405,8 +414,8 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
         for account in other {
             let id = account.0.account.id
             items.append(.custom(AccountPeerContextItem(context: self.context, account: account.0.account, peer: account.1, action: { [weak self] _, f in
-                self?.switchToAccount(id: id)
                 f(.dismissWithoutContent)
+                self?.switchToAccountFromProfile(id: id)
             }), true))
         }
         let controller = makeContextController(presentationData: presentationData, source: .reference(SettingsTabContextReferenceContentSource(sourceView: sourceView)), items: .single(ContextController.Items(content: .list(items))), recognizer: nil, gesture: gesture)

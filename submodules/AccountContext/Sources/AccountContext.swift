@@ -1907,6 +1907,8 @@ public protocol SharedAccountContext: AnyObject {
     var hasGroupCallOnScreen: Signal<Bool, NoError> { get }
     var currentGroupCallController: ViewController? { get }
         
+    /// Switch directly to the other account's chats with the tab's transition.
+    func switchToAccountFromTab(id: AccountRecordId, peer: EnginePeer)
     func switchToAccount(id: AccountRecordId, fromSettingsController settingsController: ViewController?, withChatListController chatListController: ViewController?)
     func beginNewAuth(testingEnvironment: Bool)
 }

@@ -3,22 +3,16 @@
 import argparse
 import filecmp
 import json
-import os
 from pathlib import Path
 import plistlib
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from zipfile import ZipFile
 
-ROOT = Path(__file__).resolve().parent
-UPSTREAM = "https://github.com/TelegramMessenger/Telegram-iOS.git"
-REVISION = "4334a025cfdfcbf10ed5d98d5f07914797e7c19f"
+WORK = Path(__file__).resolve().parent
 BUNDLE = "org.telegaconcept.Preview"
-CACHE = Path.home() / "Library/Caches/TelegramAccountSwitch" / REVISION[:8]
-WORK = Path(os.environ.get("TELEGA_PREVIEW_DIR", CACHE)).expanduser().resolve()
 
 
 def run(*args):
@@ -26,50 +20,11 @@ def run(*args):
 
 
 def prepare():
-    WORK.mkdir(parents=True, exist_ok=True)
-    if not (WORK / ".git").is_dir():
-        if any(WORK.iterdir()):
-            sys.exit(f"Expected an empty cache directory at {WORK}")
-        run("git", "init", "-q")
-        run("git", "remote", "add", "origin", UPSTREAM)
-    remote = subprocess.check_output(["git", "config", "remote.origin.url"], cwd=WORK, text=True)
-    if remote.strip() != UPSTREAM:
-        sys.exit(f"Unexpected Git remote in {WORK}")
-    head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
-                          cwd=WORK, capture_output=True, text=True)
-    if head.returncode:
-        run("git", "fetch", "--depth=1", "origin", REVISION)
-        run("git", "checkout", "--detach", REVISION)
-    elif head.stdout.strip() != REVISION:
-        sys.exit(f"Expected Telegram-iOS {REVISION} in {WORK}")
-
+    if not (WORK / ".git").exists():
+        sys.exit("Clone this repository with Git so its submodules can be downloaded.")
     run("git", "submodule", "update", "--init", "--recursive", "--depth=1",
         "--filter=blob:none", "--jobs=6")
-    patch = ROOT / "Source/Integration.patch"
-    applied = subprocess.run(["git", "apply", "--check", "--reverse", patch],
-                             cwd=WORK, stderr=subprocess.DEVNULL)
-    if applied.returncode:
-        run("git", "apply", patch)
-
-    core = WORK / "submodules/TelegramCore/Sources"
-    files = {
-        "Source/AccountSwitchTransition.swift": WORK / "submodules/TelegramUI/Sources",
-        "Preview/OfflinePreview.swift": core / "Account",
-        "Preview/PreviewDialogs.swift": core / "Account",
-        "Preview/PreviewNews.swift": core / "Account",
-        "Preview/PreviewNetworkEngine.swift": core / "Network",
-        "Preview/preview-configuration.json": WORK / "build-system",
-        "Preview/Avatars/*": WORK / "Telegram/PreviewAvatars",
-        "Preview/News/*": WORK / "Telegram/PreviewNews",
-    }
-    for pattern, folder in files.items():
-        folder.mkdir(parents=True, exist_ok=True)
-        for src in ROOT.glob(pattern):
-            if src.is_file() and not src.name.startswith("."):
-                dest = folder / src.name
-                if not dest.exists() or not filecmp.cmp(src, dest, shallow=False):
-                    shutil.copyfile(src, dest)
-    print(f"Prepared {WORK}", flush=True)
+    print(f"Dependencies ready in {WORK}", flush=True)
 
 
 def simulator(requested):
@@ -149,7 +104,7 @@ def launch(archive, udid):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--udid", help="target iPhone simulator UUID")
-    parser.add_argument("--prepare-only", action="store_true", help="only prepare the source tree")
+    parser.add_argument("--prepare-only", action="store_true", help="only fetch the Git submodules")
     args = parser.parse_args()
     if not args.prepare_only:
         udid = simulator(args.udid)

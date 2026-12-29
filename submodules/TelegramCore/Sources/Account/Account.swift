@@ -345,6 +345,11 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
                 |> mapToSignal { localizationSettings, proxySettings, networkEngine, leanSyncCoreInputs -> Signal<AccountResult, NoError> in
                     return postbox.transaction { transaction -> (PostboxCoding?, LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration, Bool) in
                         var state = transaction.getState()
+                        #if targetEnvironment(simulator)
+                        if OfflinePreview.isEnabled {
+                            state = OfflinePreview.prepareContent(id: id, state: state, transaction: transaction, appVersion: networkArguments.appVersion)
+                        }
+                        #endif
                         if state == nil, let backupData = backupData {
                             let backupState = AuthorizedAccountState(isTestingEnvironment: beginWithTestingEnvironment, masterDatacenterId: backupData.masterDatacenterId, peerId: PeerId(backupData.peerId), state: nil, invalidatedChannels: [])
                             state = backupState
@@ -1482,7 +1487,7 @@ public class Account {
             }
         }
         let launchTimeline = network.launchTimeline
-        self.networkStateValue.set(networkStateSignal
+        self.networkStateValue.set((OfflinePreview.isEnabled ? .single(.online(proxy: nil)) : networkStateSignal)
         |> distinctUntilChanged
         |> beforeNext { state -> Void in
             // The chat list's title as it shows: every change, the first `online` clearing the launch's title.
@@ -1528,7 +1533,7 @@ public class Account {
             if shouldBeMaster == .always && !isMaster {
                 self?.postbox.becomeMasterClient()
             }
-            return (shouldBeMaster == .now || shouldBeMaster == .always) && isMaster
+            return !OfflinePreview.isEnabled && (shouldBeMaster == .now || shouldBeMaster == .always) && isMaster
         }
         |> distinctUntilChanged
         

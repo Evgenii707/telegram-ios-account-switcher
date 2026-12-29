@@ -565,6 +565,14 @@ func initializedNetwork(accountId: AccountRecordId, arguments: NetworkInitializa
     // TelegramApi's field accessors are inlined into this module; trap if it was built against a
     // different TelegramApi layout (stale objects from an incremental non-Bazel build).
     tlVerifyClientLayout()
+    #if targetEnvironment(simulator)
+    if OfflinePreview.isEnabled {
+        // Use the isolated network constructor before any DC discovery, keychain, proxy or live engine setup.
+        let network = Network.makeForTesting(engine: PreviewNetworkEngine(datacenterId: datacenterId), basePath: basePath, encryptionProvider: arguments.encryptionProvider, datacenterId: datacenterId)
+        network.requestGate.close()
+        return .single(network)
+    }
+    #endif
     return Signal { subscriber in
         let queue = Queue()
         queue.async {

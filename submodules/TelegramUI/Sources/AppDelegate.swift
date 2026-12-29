@@ -18,6 +18,8 @@ import AccountContext
 import ChatInputDictation
 import OverlayStatusController
 import UndoUI
+import Markdown
+import TabBarLayout
 import LegacyUI
 import PassportUI
 import SettingsUI
@@ -252,6 +254,39 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     private var accountManager: AccountManager<TelegramAccountManagerTypes>?
     private var accountManagerState: AccountManagerState?
     
+    private var pendingAccountTransition: (id: AccountRecordId, peer: EnginePeer)?
+    private weak var accountTransition: AccountSwitchTransition?
+    private weak var accountSwitchNotice: UndoOverlayController?
+
+    func beginAccountTransition(id: AccountRecordId, peer: EnginePeer) {
+        self.accountSwitchNotice?.dismiss()
+        self.accountTransition?.cancelTransition()
+        self.pendingAccountTransition = (id, peer)
+        if let previous = self.mainWindow.viewController, let transition = AccountSwitchTransition(from: previous) {
+            self.accountTransition = transition
+        }
+    }
+
+    private func showAccountSwitchNotice(context: AuthorizedApplicationContext, peer: EnginePeer) {
+        guard self.contextValue === context, self.pendingAccountTransition == nil,
+              UIApplication.shared.applicationState == .active else {
+            return
+        }
+        let presentation = context.context.sharedContext.currentPresentationData.with { $0 }
+        let name = peer.displayTitle(strings: presentation.strings, displayOrder: presentation.nameDisplayOrder)
+        let text = "Switched to **\(escapedPlaintextForMarkdown(name))**"
+        let notice = UndoOverlayController(
+            presentationData: presentation,
+            content: .peers(context: context.context, peers: [peer], title: nil, text: text, customUndoText: nil),
+            position: .bottom,
+            animateInAsReplacement: !UIAccessibility.isReduceMotionEnabled,
+            appearance: .init(bottomInset: tabBarSystemBarThickness),
+            action: { _ in return false }
+        )
+        self.accountSwitchNotice = notice
+        self.mainWindow.presentInGlobalOverlay(notice)
+    }
+
     private var contextValue: AuthorizedApplicationContext?
     private let context = Promise<AuthorizedApplicationContext?>()
     private let contextDisposable = MetaDisposable()
@@ -708,6 +743,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         }
         
         let isUITest = CommandLine.arguments.contains("--ui-test")
+        let usesTestServer = isUITest || CommandLine.arguments.contains("--test-server")
 
         let rootPath: String
         if isUITest {
@@ -1099,12 +1135,14 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             return true
         }
 
-        let pushRegistry = PKPushRegistry(queue: .main)
-        if #available(iOS 9.0, *) {
-            pushRegistry.desiredPushTypes = Set([.voIP])
+        if !OfflinePreview.isEnabled {
+            let pushRegistry = PKPushRegistry(queue: .main)
+            if #available(iOS 9.0, *) {
+                pushRegistry.desiredPushTypes = Set([.voIP])
+            }
+            self.pushRegistry = pushRegistry
+            pushRegistry.delegate = self
         }
-        self.pushRegistry = pushRegistry
-        pushRegistry.delegate = self
 
         self.accountManagerState = extractAccountManagerState(records: accountManager._internalAccountRecordsSync())
         let _ = (accountManager.accountRecords()
@@ -1119,7 +1157,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             }
         }
         
-        let sharedContextSignal = currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle)
+        let sharedContextSignal = OfflinePreview.prepareAccounts(accountManager: accountManager)
+        |> mapToSignal { _ in currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle) }
         |> map { initialPresentationDataAndSettings -> (AccountManager, InitialPresentationDataAndSettings) in
             return (accountManager, initialPresentationDataAndSettings)
         }
@@ -1155,7 +1194,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                         self.mainWindow.coveringView = nil
                     }
                 }
-            }, appDelegate: self, testingEnvironment: isUITest)
+            }, appDelegate: self, testingEnvironment: usesTestServer)
             navigationBarOverflowMenuPresenter = { [weak sharedContext] sourceView, items in
                 guard let sharedContext, let mainWindow = sharedContext.mainWindow else {
                     return
@@ -1514,8 +1553,25 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                     print("Launch to ready took \((CFAbsoluteTimeGetCurrent() - launchStartTime) * 1000.0) ms")
 
                     self.mainWindow.debugAction = nil
-                    self.mainWindow.viewController = context.rootController
-                    
+                    let pending = self.pendingAccountTransition
+                    self.pendingAccountTransition = nil
+                    if let pending, pending.id == context.context.account.id, !firstTime {
+                        self.mainWindow.viewController = context.rootController
+                        let showNotice = { [weak delegate = self, weak applicationContext = context] in
+                            guard let delegate, let applicationContext else { return }
+                            delegate.showAccountSwitchNotice(context: applicationContext, peer: pending.peer)
+                        }
+                        if let transition = self.accountTransition {
+                            transition.reveal(context.rootController.view, completion: showNotice)
+                        } else {
+                            showNotice()
+                        }
+                    } else {
+                        self.accountTransition?.cancelTransition()
+                        self.accountSwitchNotice?.dismiss()
+                        self.mainWindow.viewController = context.rootController
+                    }
+
                     #if DEBUG
                     if firstTime {
                         self.runCommentsCacheResetLaunchArguments(context: context.context)
@@ -1547,6 +1603,9 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                     }))
                 }))
             } else {
+                self.pendingAccountTransition = nil
+                self.accountTransition?.cancelTransition()
+                self.accountSwitchNotice?.dismiss()
                 self.mainWindow.viewController = nil
                 self.mainWindow.topLevelOverlayControllers = []
                 contextReadyDisposable.set(nil)
@@ -1776,7 +1835,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             })
         }
         
-        if #available(iOS 12.0, *) {
+        if #available(iOS 12.0, *), !OfflinePreview.isEnabled {
             UIApplication.shared.registerForRemoteNotifications()
         }
         
@@ -1842,7 +1901,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             if case .internal = context.sharedContext.applicationBindings.appBuildType {
                 defaultAutoBenchmarkReflectors = true
             }
-            if context.sharedContext.immediateExperimentalUISettings.autoBenchmarkReflectors ?? defaultAutoBenchmarkReflectors {
+            if !OfflinePreview.isEnabled, context.sharedContext.immediateExperimentalUISettings.autoBenchmarkReflectors ?? defaultAutoBenchmarkReflectors {
                 reflectorBenchmarkDisposable.set((context.sharedContext.applicationBindings.applicationInForeground
                 |> distinctUntilChanged
                 |> deliverOnMainQueue).startStrict(next: { value in
@@ -1933,6 +1992,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     private var backgroundUploadResultSubscribers: [String: Bag<(String?) -> Void>] = [:]
     
     func uploadInBackround(postbox: Postbox, resource: MediaResource) -> Signal<String?, NoError> {
+        guard !OfflinePreview.isEnabled else { return .single(nil) }
         let baseAppBundleId = Bundle.main.bundleIdentifier!
         let session = self.urlSession(identifier: "\(baseAppBundleId).backroundSession")
         
@@ -3375,6 +3435,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
     
     func requestNotificationTokenInvalidation() {
+        guard !OfflinePreview.isEnabled else { return }
         UIApplication.shared.unregisterForRemoteNotifications()
         DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 1.0, execute: {
             UIApplication.shared.registerForRemoteNotifications()
@@ -3382,6 +3443,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
     
     private func registerForNotifications(context: AccountContextImpl, authorize: Bool = true, completion: @escaping (Bool) -> Void = { _ in }) {
+        guard !OfflinePreview.isEnabled else {
+            completion(false)
+            return
+        }
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
         let _ = (context.sharedContext.accountManager.transaction { transaction -> Bool in
             let settings = transaction.getSharedData(ApplicationSpecificSharedDataKeys.inAppNotificationSettings)?.get(InAppNotificationSettings.self) ?? InAppNotificationSettings.defaultSettings
@@ -3516,7 +3581,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 }
             }
             |> deliverOnMainQueue).start(next: { sharedContext, urlString in
-                guard buildConfig.isInternalBuild || sharedContext.sharedContext.immediateExperimentalUISettings.enableUpdates else {
+                guard !OfflinePreview.isEnabled, buildConfig.isInternalBuild || sharedContext.sharedContext.immediateExperimentalUISettings.enableUpdates else {
                     return
                 }
                 guard let url = urlString.flatMap({ URL(string: $0) }) else {
